@@ -84,6 +84,16 @@ branch for reproducible builds.
 - Named `use` aliases and re-exports are handled syntactically; glob imports, cross-crate resolution, conditional compilation, type aliases, and macro source provenance remain limited.
 - This returns file candidates, not exact line ranges. Java and C/C++ provide initial syntactic symbol discovery.
 
+## Rust source-only and batched resolution
+
+For diagnostic integrations use `RustSourceResolver::from_sources(paths)`
+and optionally `.with_roots([RustSourceRoot { path, crate_name }])` with
+compiler-reported target roots. `resolve_files_many(["Widget", "Widget::run"])`
+indexes the supplied files once, including tolerant parsing when needed.
+This path never launches Cargo metadata, cargo-expand or rustc and does not
+require a manifest. Orphan files use conventional module suffixes; no crate
+name is invented. Results are syntactic candidates, not compiler bindings.
+
 ## Maven / Java
 
 `MavenJavaResolver::new(project_dir)?` accepts a project directory even without
@@ -91,8 +101,10 @@ branch for reproducible builds.
 interfaces, enums and records. Uses `fsscanner` to find `src/main/java` and
 `src/test/java` files, including nested modules, excluding `target`. No Maven
 subprocess is launched. This is syntactic matching, not Java compiler name
-resolution; imports, methods, inheritance and nested type qualification are not
-yet supported.
+resolution; imports, inheritance and overload resolution are not yet supported. Methods,
+fields and nested types are indexed syntactically. Use
+`MavenJavaResolver::from_sources(paths)` for Meson, direct javac, generated
+sources or arbitrary source roots, and `resolve_files_many` for batches.
 
 ### Broken / incomplete Maven projects
 
@@ -117,10 +129,32 @@ project (including system headers and external `-I` directories) are not yet
 indexed. Initial limitations: no macro expansion, compiler-level name resolution
 or exact source ranges. The compilation database itself must be valid JSON.
 
-### Implementation status (C/C++)
+### Explicit source inventory and batch resolution
 
-**Not yet tested or validated:** The current compile_commands/Clang
-implementation, including header discovery, has been committed but has not yet
-been compiled or executed by the assistant. The included tests are proposed
-checks, not evidence of a successful test run. Run `cargo build`, `cargo test`,
-and `cargo clippy -- -D warnings` before relying on this backend.
+Build-system integrations can use `CompileCommandsClangResolver::from_sources`
+with their own C/C++ source/header paths, even if no compilation database is
+available. No directory scan or compiler invocation is required. Resolve a
+batch via `resolve_files_many(["demo::Widget", "demo::Widget::run"])` to read
+and parse each file once; results are sorted file candidates, not verified
+compiler name bindings.
+
+
+## Source inventory and file dependencies
+
+Build integrations can call `source_inventory::SourceInventory::discover`
+with the working directory, existing command arguments and captured output.
+The resolver performs bounded, read-only discovery, resolves reported paths,
+and batches symbol queries for C/C++, Rust and Java. Cargo locations use
+`resolve_cargo_path` with the reported manifest and target context. No build,
+metadata command or compiler is started by these APIs.
+
+`cpp_dependencies` reads existing Make-style depfiles and Ninja v4 logs;
+`rust_dependencies` accepts records with the absolute matching crate root.
+Both return flat compilation-unit evidence, rejecting conflicting records.
+`java_dependencies` indexes exact qualified declarations and follows
+unambiguous explicit imports (including static imports) through local Java
+files, returning direct and transitive paths. Cycles are handled and ambiguous
+or unresolved imports are not guessed. Wildcard package imports, implicit
+same-package references, generated or external classpaths and semantic
+binding are not fully analyzed. All results are explicitly incomplete; missing
+evidence does not prove that there are no dependencies.

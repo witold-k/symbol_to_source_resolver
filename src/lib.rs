@@ -6,6 +6,7 @@
 pub mod cargo_rust;
 pub mod compile_commands_clang;
 pub mod maven_java;
+pub mod source_inventory;
 
 use cargo_rust::CargoRustResolver;
 use compile_commands_clang::{CompileCommandsClangError, CompileCommandsClangResolver};
