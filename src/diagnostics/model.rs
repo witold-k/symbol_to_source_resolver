@@ -98,6 +98,9 @@ pub struct Diagnostic {
     #[serde(default)]
     pub backtrace: Vec<DiagnosticFrame>,
     pub dependencies: DiagnosticDependencies,
+    /// Discovery or indexing reached a safety bound; candidates may be partial.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub enrichment_truncated: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub symbols: Vec<DiagnosticSymbol>,
     pub package_id: Option<String>,
@@ -116,7 +119,7 @@ impl Diagnostic {
             language, compiler: compiler.into(), severity: severity.into(), message: message.into(),
             code: None, file: None, line: None, column: None,
             locations: Vec::new(), children: Vec::new(), backtrace: Vec::new(),
-            dependencies: Default::default(), symbols: Vec::new(),
+            dependencies: Default::default(), enrichment_truncated: false, symbols: Vec::new(),
             package_id: None, target: None, rendered: None,
         }
     }

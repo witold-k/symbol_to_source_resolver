@@ -12,6 +12,9 @@ fn is_rust(path: &Path) -> bool { path.extension().is_some_and(|ext| ext == "rs"
 fn is_java(path: &Path) -> bool { path.extension().is_some_and(|ext| ext == "java") }
 
 const MAX_FILES: usize = 16_384;
+type SymbolMatches = BTreeMap<String, Vec<PathBuf>>;
+type DependencyMatches = BTreeMap<PathBuf, FileDependencies>;
+
 const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
 
 pub fn cpp_language(path: &Path) -> Option<SourceLanguage> {
@@ -80,6 +83,7 @@ pub struct SourceInventory {
     bases: Vec<PathBuf>,
     artifacts: Vec<PathBuf>,
     sources: BTreeSet<PathBuf>,
+    generated_sources: BTreeSet<PathBuf>,
     truncated: bool,
 }
 
@@ -102,6 +106,11 @@ impl SourceInventory {
         let mut truncated = false;
         let mut bases = Vec::new();
         add_base(&mut bases, &cwd, &cwd, &mut truncated);
+        // Compiler-reported source roots have the same priority as the cwd.
+        for root in roots {
+            add_base(&mut bases, &cwd, root, &mut truncated);
+        }
+        let source_root_count = bases.len();
         for pair in args.windows(2) {
             if matches!(pair[0].as_str(), "--build" | "--output-folder" | "-C" | "-B" | "--test-dir" | "--target-dir") {
                 add_base(&mut bases, &cwd, Path::new(&pair[1]), &mut truncated);
@@ -120,46 +129,70 @@ impl SourceInventory {
         for name in ["build", "target", "out"] {
             add_base(&mut bases, &cwd, Path::new(name), &mut truncated);
         }
-        for root in roots {
-            add_base(&mut bases, &cwd, root, &mut truncated);
-        }
-        let mut queue: VecDeque<_> = bases.iter().rev().map(|path| (path.clone(), 0)).collect();
+        let secondary_roots: BTreeSet<_> = bases[source_root_count..].iter().cloned().collect();
+        let mut primary: VecDeque<_> = bases[..source_root_count].iter().map(|path| (path.clone(), 0)).collect();
+        let mut secondary: VecDeque<_> = secondary_roots.iter().map(|path| (path.clone(), 0)).collect();
         let mut visited = BTreeSet::new();
         let mut artifacts = Vec::new();
         let mut sources = BTreeSet::new();
-        let mut count = 0;
-        while let Some((dir, depth)) = queue.pop_front() {
+        let mut generated_sources = BTreeSet::new();
+        // Generated outputs cannot consume the source traversal budget.
+        // Both queues have their own bounded, deterministic entry allowance.
+        let mut primary_count = 0;
+        let mut secondary_count = 0;
+        loop {
+            let (entry, count, generated) = if let Some(entry) = primary.pop_front() {
+                (entry, &mut primary_count, false)
+            } else if let Some(entry) = secondary.pop_front() {
+                (entry, &mut secondary_count, true)
+            } else {
+                break;
+            };
+            let (dir, depth) = entry;
             if !visited.insert(dir.clone()) { continue; }
-            if depth > 12 || count >= MAX_FILES {
+            if depth > 12 || *count >= MAX_FILES {
                 truncated = true;
                 continue;
             }
             let Ok(entries) = fs::read_dir(&dir) else { continue };
             // Do not select an arbitrary subset based on filesystem iteration
             // order. If a directory cannot fit, omit it and record truncation.
-            let mut entries: Vec<_> = entries.take(MAX_FILES - count + 1).collect();
-            if entries.len() > MAX_FILES - count {
+            let mut entries: Vec<_> = entries.take(MAX_FILES - *count + 1).collect();
+            if entries.len() > MAX_FILES - *count {
                 truncated = true;
-                count = MAX_FILES;
+                *count = MAX_FILES;
                 continue;
             }
-            count += entries.len();
+            *count += entries.len();
             entries.sort_by_key(|entry| entry.as_ref().ok().map(|entry| entry.file_name()));
             for entry in entries.into_iter().flatten() {
                 let path = entry.path();
                 let Ok(kind) = entry.file_type() else { continue };
                 if kind.is_dir() {
                     if !matches!(entry.file_name().to_str(), Some(".git" | ".pixi" | ".build-wrapper-cache" | "node_modules" | ".svn" | ".hg" | "downloads" | "sstate-cache")) {
-                        queue.push_back((path, depth + 1));
+                        if generated || secondary_roots.contains(&path)
+                            || matches!(entry.file_name().to_str(), Some("build" | "target" | "out"))
+                        {
+                            secondary.push_back((path, depth + 1));
+                        } else {
+                            primary.push_back((path, depth + 1));
+                        }
                     }
                 } else if kind.is_file() {
                     let name = entry.file_name();
                     if cpp_language(&path).is_some() || path.extension().is_some_and(|ext| ext == "rs" || ext == "java") {
-                        sources.insert(path.clone());
+                        if generated {
+                            generated_sources.insert(path.clone());
+                        } else {
+                            sources.insert(path.clone());
+                        }
                     }
                     if name == "compile_commands.json" {
                         // Only the recorded compiler working directories, not
                         // command strings (which are never executed).
+                        if entry.metadata().is_ok_and(|metadata| metadata.len() > MAX_FILE_BYTES) {
+                            truncated = true;
+                        }
                         if let Some(bytes) = read(&path)
                             && let Ok(entries) = compilation_database::entries(&path, &bytes)
                         {
@@ -194,7 +227,7 @@ impl SourceInventory {
         }
         artifacts.sort();
         artifacts.dedup();
-        Self { bases, artifacts, sources, truncated }
+        Self { bases, artifacts, sources, generated_sources, truncated }
     }
 
     /// Whether an anchor, directory-entry or depth bound stopped discovery.
@@ -216,10 +249,11 @@ impl SourceInventory {
     /// Reuse discovery; no separate project scan. Prefer the actual compiler
     /// locations and observed dependency files, then other source candidates.
     /// The budget limits tolerant symbol parsing on large projects.
-    fn symbol_sources(&self, preferred: BTreeSet<PathBuf>, accepts: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
+    fn symbol_sources(&self, preferred: BTreeSet<PathBuf>, accepts: impl Fn(&Path) -> bool) -> (Vec<PathBuf>, bool) {
+        let mut truncated = false;
         let mut budget = 32 * 1024 * 1024;
         let mut selected = BTreeSet::new();
-        for path in preferred.iter().chain(&self.sources) {
+        for path in preferred.iter().chain(&self.sources).chain(&self.generated_sources) {
             if selected.contains(path) || !accepts(path) {
                 continue;
             }
@@ -228,17 +262,27 @@ impl SourceInventory {
             if metadata.is_file() && size <= 2 * 1024 * 1024 && size <= budget {
                 selected.insert(path.clone());
                 budget -= size;
+            } else if metadata.is_file() {
+                truncated = true;
             }
         }
-        selected.into_iter().collect()
+        (selected.into_iter().collect(), truncated)
     }
 
     pub fn cpp_dependencies(&self, units: &BTreeSet<PathBuf>) -> BTreeMap<PathBuf, FileDependencies> {
+        self.cpp_dependencies_with_status(units).0
+    }
+
+    pub(crate) fn cpp_dependencies_with_status(&self, units: &BTreeSet<PathBuf>) -> (DependencyMatches, bool) {
         self.dependencies_matching(units, is_cpp_unit)
     }
 
     /// Existing Cargo dep-info, only when the absolute crate root identifies it.
     pub fn rust_dependencies(&self, units: &BTreeSet<PathBuf>) -> BTreeMap<PathBuf, FileDependencies> {
+        self.rust_dependencies_with_status(units).0
+    }
+
+    pub(crate) fn rust_dependencies_with_status(&self, units: &BTreeSet<PathBuf>) -> (DependencyMatches, bool) {
         self.dependencies_matching(units, |path| path.is_absolute() && is_rust(path))
     }
 
@@ -246,47 +290,65 @@ impl SourceInventory {
     pub fn java_dependencies(&self, files: &BTreeSet<PathBuf>) -> BTreeMap<PathBuf, FileDependencies> {
         if files.is_empty() { return BTreeMap::new(); }
         let Ok(mut analysis) = JavaAnalysis::new() else { return BTreeMap::new(); };
-        super::java_dependencies::dependencies(&mut analysis, &self.symbol_sources(files.clone(), is_java), files)
+        super::java_dependencies::dependencies(&mut analysis, &self.symbol_sources(files.clone(), is_java).0, files)
     }
 
     /// Reuse parsed Java facts across dependency and symbol enrichment while
     /// retaining the original independent source selection budgets.
     pub(crate) fn java_enrichment(&self, files: &BTreeSet<PathBuf>, queries: &BTreeSet<String>)
-        -> (BTreeMap<PathBuf, FileDependencies>, BTreeMap<String, Vec<PathBuf>>)
+        -> (DependencyMatches, SymbolMatches, bool)
     {
         let Ok(mut analysis) = JavaAnalysis::new() else { return Default::default(); };
+        let mut truncated = self.truncated;
         let dependencies = if files.is_empty() { BTreeMap::new() } else {
-            super::java_dependencies::dependencies(&mut analysis, &self.symbol_sources(files.clone(), is_java), files)
+            let (sources, limited) = self.symbol_sources(files.clone(), is_java);
+            truncated |= limited;
+            super::java_dependencies::dependencies(&mut analysis, &sources, files)
         };
         let symbols = if queries.is_empty() { BTreeMap::new() } else {
             let preferred = files.iter().cloned().chain(dependencies.values().flat_map(|d| d.transitive.iter().cloned())).collect();
-            analysis.resolve(self.symbol_sources(preferred, is_java).iter(), queries)
+            let (sources, limited) = self.symbol_sources(preferred, is_java);
+            truncated |= limited;
+            analysis.resolve(sources.iter(), queries)
         };
-        (dependencies, symbols)
+        (dependencies, symbols, truncated)
     }
 
     /// Resolve a batch within the bounded inventory, preferring diagnostic
     /// locations and observed dependencies. No backend command is executed.
-    pub fn resolve_symbols(&self, language: SourceLanguage, preferred: BTreeSet<PathBuf>, queries: &BTreeSet<String>, rust_roots: Vec<RustSourceRoot>) -> BTreeMap<String, Vec<PathBuf>> {
-        if queries.is_empty() { return BTreeMap::new(); }
-        let symbols = queries.iter().map(String::as_str);
-        match language {
-            SourceLanguage::C | SourceLanguage::Cpp | SourceLanguage::COrCpp => {
-                CompileCommandsClangResolver::from_sources(self.symbol_sources(preferred, |path| cpp_language(path).is_some())).resolve_files_many(symbols)
-            }
-            SourceLanguage::Rust => RustSourceResolver::from_sources(self.symbol_sources(preferred, is_rust))
-                .with_roots(rust_roots).resolve_files_many(symbols),
-            SourceLanguage::Java => MavenJavaResolver::from_sources(self.symbol_sources(preferred, is_java))
-                .resolve_files_many(symbols).unwrap_or_default(),
-        }
+    pub fn resolve_symbols(&self, language: SourceLanguage, preferred: BTreeSet<PathBuf>, queries: &BTreeSet<String>, rust_roots: Vec<RustSourceRoot>) -> SymbolMatches {
+        self.resolve_symbols_with_status(language, preferred, queries, rust_roots).0
     }
 
-    fn dependencies_matching(&self, units: &BTreeSet<PathBuf>, is_source: impl Fn(&Path) -> bool) -> BTreeMap<PathBuf, FileDependencies> {
+    /// As above, including whether discovery or indexing limits omitted work.
+    pub fn resolve_symbols_with_status(&self, language: SourceLanguage, preferred: BTreeSet<PathBuf>, queries: &BTreeSet<String>, rust_roots: Vec<RustSourceRoot>) -> (SymbolMatches, bool) {
+        if queries.is_empty() { return (BTreeMap::new(), self.truncated); }
+        let symbols = queries.iter().map(String::as_str);
+        let accepts: fn(&Path) -> bool = match language {
+            SourceLanguage::C | SourceLanguage::Cpp | SourceLanguage::COrCpp => |path| cpp_language(path).is_some(),
+            SourceLanguage::Rust => is_rust,
+            SourceLanguage::Java => is_java,
+        };
+        let (sources, limited) = self.symbol_sources(preferred, accepts);
+        let (matches, indexing_limited) = match language {
+            SourceLanguage::C | SourceLanguage::Cpp | SourceLanguage::COrCpp => {
+                (CompileCommandsClangResolver::from_sources(sources).resolve_files_many(symbols), false)
+            }
+            SourceLanguage::Rust => RustSourceResolver::from_sources(sources)
+                .with_roots(rust_roots).resolve_files_many_with_status(symbols),
+            SourceLanguage::Java => (MavenJavaResolver::from_sources(sources)
+                .resolve_files_many(symbols).unwrap_or_default(), false),
+        };
+        (matches, self.truncated || limited || indexing_limited)
+    }
+
+    fn dependencies_matching(&self, units: &BTreeSet<PathBuf>, is_source: impl Fn(&Path) -> bool) -> (DependencyMatches, bool) {
         // Read each artefact at most once per stage. Records are flat and may
         // be from an earlier build. Conflicting configurations are ambiguous.
         if units.is_empty() {
-            return BTreeMap::new();
+            return (BTreeMap::new(), self.truncated);
         }
+        let mut truncated = self.truncated;
         type Candidates = (BTreeSet<BTreeSet<PathBuf>>, BTreeSet<PathBuf>);
         let mut matches = BTreeMap::<PathBuf, Candidates>::new();
         let names: BTreeSet<_> = units.iter().filter_map(|path| path.file_name()).collect();
@@ -295,7 +357,11 @@ impl SourceInventory {
             let Ok(metadata) = fs::metadata(artifact) else { continue };
             if metadata.len() > budget {
                 // Incomplete search: do not claim a unique configuration.
-                return BTreeMap::new();
+                return (BTreeMap::new(), true);
+            }
+            if metadata.len() > MAX_FILE_BYTES {
+                truncated = true;
+                continue;
             }
             let Some(bytes) = read(artifact) else { continue };
             budget = budget.saturating_sub(bytes.len() as u64);
@@ -337,7 +403,7 @@ impl SourceInventory {
                 }
             }
         }
-        matches.into_iter().filter_map(|(unit, (candidates, evidence))| {
+        let dependencies = matches.into_iter().filter_map(|(unit, (candidates, evidence))| {
             if candidates.len() != 1 { return None; }
             Some((unit.clone(), FileDependencies {
                 scope: DependencyScope::CompilationUnit,
@@ -347,6 +413,7 @@ impl SourceInventory {
                 compilation_unit: Some(unit),
                 evidence: evidence.into_iter().collect(),
             }))
-        }).collect()
+        }).collect();
+        (dependencies, truncated)
     }
 }

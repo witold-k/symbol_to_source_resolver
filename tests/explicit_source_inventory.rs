@@ -62,8 +62,9 @@ fn rust_module_cycles_stop_but_sibling_aliases_remain_visible() {
     fs::write(&other, r#"#[path="lib.rs"] mod back; pub struct Shared;"#).unwrap();
     let resolver = RustSourceResolver::from_sources([&lib, &other])
         .with_roots([RustSourceRoot { path: lib.clone(), crate_name: "demo".into() }]);
-    let results = resolver.resolve_files_many(["demo::Root", "demo::first::Shared",
+    let (results, truncated) = resolver.resolve_files_many_with_status(["demo::Root", "demo::first::Shared",
         "demo::second::Shared", "demo::looping::Root", "demo::first::back::Root"]);
+    assert!(!truncated);
     assert_eq!(results["demo::Root"], vec![lib.canonicalize().unwrap()]);
     for query in ["demo::first::Shared", "demo::second::Shared"] {
         assert_eq!(results[query], vec![other.canonicalize().unwrap()]);
@@ -89,5 +90,29 @@ fn rust_deep_external_module_chain_is_bounded() {
     let deepest = format!("demo::{}Deep79", "next::".repeat(79));
     assert!(resolver.resolve_files(&deepest).is_empty());
     assert_eq!(resolver.resolve_files("demo::next::Deep1"), vec![paths[1].canonicalize().unwrap()]);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn rust_repeated_noncyclic_module_aliases_are_bounded_and_report_partial_results() {
+    let root = std::env::temp_dir().join(format!("rust-dag-inventory-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    // Twenty physical files would expand to over a million qualified visits.
+    let paths: Vec<_> = (0..21).map(|i| root.join(format!("m{i}.rs"))).collect();
+    for (i, path) in paths.iter().enumerate() {
+        let contents = if i + 1 == paths.len() { "pub struct Example;".into() }
+            else { format!("#[path=\"m{0}.rs\"] mod left; #[path=\"m{0}.rs\"] mod right;", i+1) };
+        fs::write(path, contents).unwrap();
+    }
+    let resolver = RustSourceResolver::from_sources(&paths)
+        .with_roots([RustSourceRoot { path: paths[0].clone(), crate_name: "demo".into() }]);
+    let first = format!("demo::{}Example", "left::".repeat(20));
+    let (results, truncated) = resolver.resolve_files_many_with_status(["Example", first.as_str()]);
+    assert!(truncated);
+    let expected = vec![paths[20].canonicalize().unwrap()];
+    assert_eq!(results["Example"], expected);
+    assert_eq!(results[&first], expected);
+    assert_eq!(resolver.resolve_files_many_with_status(["Example", first.as_str()]), (results, true));
     fs::remove_dir_all(root).unwrap();
 }

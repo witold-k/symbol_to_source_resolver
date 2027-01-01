@@ -359,3 +359,45 @@ fn java_maven_abbreviated_replays_keep_full_notes_and_distinct_symbols() {
         assert_eq!(result[2].children[1].message, "location: class Other");
     }
 }
+
+#[test]
+fn oversized_build_directory_does_not_hide_project_sources() {
+    let f = Fixture::new();
+    f.file("src/main.cpp", "");
+    f.file("src/definition.cpp", "void missing() {}");
+    fs::create_dir_all(f.0.join("build")).unwrap();
+    for i in 0..16_385 {
+        fs::File::create(f.0.join(format!("build/{i}.tmp"))).unwrap();
+    }
+    let diagnostics = f.output("src/main.cpp:1:15: error: 'missing' was not declared in this scope\n");
+    assert_eq!(diagnostics.len(), 1);
+    let d = &diagnostics[0];
+    assert!(d.enrichment_truncated);
+    assert_eq!(d.symbols[0].candidate_files, vec![f.0.join("src/definition.cpp")]);
+    assert_eq!(d.file, Some(f.0.join("src/main.cpp")));
+    assert_eq!(serde_json::to_value(d).unwrap()["enrichment_truncated"], true);
+    fs::remove_dir_all(f.0.join("build")).unwrap();
+    let complete = f.output("src/main.cpp:1:15: error: 'missing' was not declared in this scope\n");
+    assert!(!complete[0].enrichment_truncated);
+    let json = serde_json::to_value(&complete[0]).unwrap();
+    assert!(json.get("enrichment_truncated").is_none());
+    assert!(!serde_json::from_value::<Diagnostic>(json).unwrap().enrichment_truncated);
+}
+
+#[test]
+fn known_source_and_dependency_byte_limits_are_reported() {
+    let f = Fixture::new();
+    f.file("main.cpp", "");
+    f.file("definition.cpp", "void missing() {}");
+    let oversized = fs::File::create(f.0.join("large.cpp")).unwrap();
+    oversized.set_len(2 * 1024 * 1024 + 1).unwrap();
+    let diagnostics = f.output("main.cpp:1:15: error: 'missing' was not declared in this scope\n");
+    assert!(diagnostics[0].enrichment_truncated);
+    assert_eq!(diagnostics[0].symbols[0].candidate_files, vec![f.0.join("definition.cpp")]);
+    fs::remove_file(f.0.join("large.cpp")).unwrap();
+    let oversized = fs::File::create(f.0.join("large.d")).unwrap();
+    oversized.set_len(64 * 1024 * 1024 + 1).unwrap();
+    let diagnostics = f.output("main.cpp:1:15: error: bad expression\n");
+    assert!(diagnostics[0].enrichment_truncated);
+    assert!(!diagnostics[0].dependencies.complete);
+}

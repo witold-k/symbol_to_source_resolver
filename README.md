@@ -177,7 +177,10 @@ with the working directory, existing command arguments and captured output.
 The resolver performs bounded, read-only discovery, resolves reported paths,
 and batches symbol queries for C/C++, Rust and Java. Cargo locations use
 `resolve_cargo_path` with the reported manifest and target context. No build,
-metadata command or compiler is started by these APIs. Discovery uses deterministic directory traversal and exposes `discovery_truncated()` for anchor, entry or depth limit exhaustion; results are always scoped to observed sources.
+metadata command or compiler is started by these APIs. Discovery traverses source roots before generated output roots, with separate
+entry budgets. `discovery_truncated()` reports discovery safety limits;
+`resolve_symbols_with_status()` adds indexing and source selection limits to
+its candidate map. Results remain scoped to observed sources.
 
 `cpp_dependencies` reads existing Make-style depfiles and Ninja v4 logs;
 `rust_dependencies` accepts records with the absolute matching crate root.
@@ -244,7 +247,11 @@ Cargo JSON, textual Rust compiler panics, C/C++, then Java, rather than a
 reconstructed chronology across stdout and stderr.
 
 A source inventory is discovered lazily only for recognized diagnostics.
-C/C++ and Java share it; Java import and symbol matching reuse parsed source facts (including comments in package declarations). Rust module traversal guards against circular physical-file references without dropping valid sibling aliases. Rust may require separate crate-root and stream
+C/C++ and Java share it; Java import and symbol matching reuse parsed source facts (including comments in package declarations). Rust module traversal guards against circular physical-file references without
+dropping valid sibling aliases. It also bounds qualified module visits and
+indexing work and reuses a bounded per-query parse cache, preventing repeated
+noncyclic aliases from expanding without limit. `RustSourceResolver::resolve_files_many_with_status()`
+returns the candidates and a truncation flag. Rust may require separate crate-root and stream
 evidence. Reported source filenames, optional resolved absolute paths and
 locations, ordered backtrace frames, nested notes and bounded symbol
 candidates are preserved. Unknown files or positions remain unknown; a
@@ -252,6 +259,14 @@ candidate symbol file never replaces a compiler-reported location. Dependency
 evidence is taken only from existing local records and is explicitly
 incomplete (see the source-inventory section above). This is compiler-output
 interpretation, not a compiler or semantic analyzer.
+
+When a known discovery, source-byte, dependency-artifact or Rust indexing
+bound omits work, the affected diagnostic batch has
+`enrichment_truncated: true`. The field is omitted when false and defaults to
+false when reading older JSON. It never replaces compiler locations, notes
+or available candidates. False is not a completeness guarantee. See
+[Source inventory and limits](docs/architecture.md#source-inventory-and-limits)
+for the exact budgets.
 
 Regression tests exercise the standalone parser with captured mixed-language
 output, nested backtraces, note association, unresolved paths and dependency

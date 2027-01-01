@@ -43,8 +43,10 @@ pub(super) fn assign_dependencies(
     diagnostics: &mut [Diagnostic],
     units: Vec<Option<PathBuf>>,
     dependencies: &BTreeMap<PathBuf, DiagnosticDependencies>,
+    truncated: bool,
 ) {
     for (diagnostic, unit) in diagnostics.iter_mut().zip(units) {
+        diagnostic.enrichment_truncated |= truncated;
         if let Some(dependencies) = unit.as_ref().and_then(|unit| dependencies.get(unit)) {
             diagnostic.dependencies = dependencies.clone();
         }
@@ -63,7 +65,10 @@ pub(super) fn resolve_symbols(
     if names.is_empty() { return; }
     let preferred = diagnostics.iter().flat_map(|d| d.file.iter().chain(&d.dependencies.transitive))
         .cloned().chain(roots.iter().map(|root| root.path.clone())).collect();
-    let matches = inventory.resolve_symbols(language, preferred, &names, roots);
+    let (matches, truncated) = inventory.resolve_symbols_with_status(language, preferred, &names, roots);
+    for diagnostic in diagnostics.iter_mut() {
+        diagnostic.enrichment_truncated |= truncated;
+    }
     for symbol in diagnostics.iter_mut().flat_map(|d| &mut d.symbols) {
         symbol.candidate_files = matches.get(&symbol.name).cloned().unwrap_or_default();
     }

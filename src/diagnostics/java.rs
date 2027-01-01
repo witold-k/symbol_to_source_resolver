@@ -247,8 +247,8 @@ pub(super) fn parse(inventories: &Inventories, stdout: &str, stderr: &str) -> Ve
     }
     let files: Vec<_> = result.iter().map(|d| d.file.clone()).collect();
     let names = result.iter().flat_map(|d| d.symbols.iter().map(|s| s.name.clone())).collect();
-    let (dependencies, matches) = inventory.java_enrichment(&files.iter().flatten().cloned().collect(), &names);
-    enrichment::assign_dependencies(&mut result, files, &dependencies);
+    let (dependencies, matches, truncated) = inventory.java_enrichment(&files.iter().flatten().cloned().collect(), &names);
+    enrichment::assign_dependencies(&mut result, files, &dependencies, truncated);
     for symbol in result.iter_mut().flat_map(|d| &mut d.symbols) {
         symbol.candidate_files = matches.get(&symbol.name).cloned().unwrap_or_default();
     }

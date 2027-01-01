@@ -175,6 +175,7 @@ pub(super) fn parse(inventories: &Inventories, stdout: &str, cwd: &Path) -> Vec<
             backtrace,
             // rustc's diagnostic events do not describe file dependencies.
             dependencies: Default::default(),
+            enrichment_truncated: false,
             symbols: Vec::new(),
             package_id: message.package_id,
             target: message.target.map(|target| target.name),
@@ -290,8 +291,8 @@ fn enrich(inventories: &Inventories, diagnostics: &mut [Diagnostic], roots: Vec<
     if unit_set.is_empty() && diagnostics.iter().all(|d| d.symbols.is_empty()) { return; }
     // Cargo already reported the crate roots. Never invoke cargo metadata.
     inventories.with_rust(&roots, |inventory| {
-        let dependencies = inventory.rust_dependencies(&unit_set);
-        enrichment::assign_dependencies(diagnostics, units, &dependencies);
+        let (dependencies, truncated) = inventory.rust_dependencies_with_status(&unit_set);
+        enrichment::assign_dependencies(diagnostics, units, &dependencies, truncated);
         enrichment::resolve_symbols(inventory, DiagnosticLanguage::Rust, diagnostics, roots.clone());
     });
 }

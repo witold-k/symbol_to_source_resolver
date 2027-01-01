@@ -7,6 +7,20 @@ use crate::SymbolResolver;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use syn::{Item, Type, UseTree};
+use std::rc::Rc;
+
+// Bound qualified module expansion independently of physical file count.
+// A noncyclic graph can still have exponentially many qualified paths.
+const MAX_MODULE_DEPTH: usize = 64;
+const MAX_MODULE_VISITS: usize = 16_384;
+const MAX_INDEX_WORK: usize = 262_144;
+const MAX_PARSE_CACHE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_PARSE_BYTES: usize = 64 * 1024 * 1024;
+
+enum ParsedFile {
+    Syn(syn::File),
+    Tolerant { source: String, tree: tree_sitter::Tree },
+}
 
 #[derive(Default)]
 struct ScanContext {
@@ -17,6 +31,66 @@ struct ScanContext {
     definitions: BTreeMap<Vec<String>, BTreeSet<PathBuf>>,
     implementations: Vec<(Vec<String>, PathBuf)>,
     aliases: BTreeMap<Vec<String>, Vec<String>>,
+    parsed: BTreeMap<PathBuf, Rc<ParsedFile>>,
+    cached_bytes: usize,
+    parsed_bytes: usize,
+    work: usize,
+    truncated: bool,
+}
+
+impl ScanContext {
+    fn index_step(&mut self, module: &[String]) -> bool {
+        if module.len() > MAX_MODULE_DEPTH || self.work >= MAX_INDEX_WORK {
+            self.truncated = true;
+            return false;
+        }
+        self.work += 1;
+        true
+    }
+
+    fn expansion_exhausted(&mut self) -> bool {
+        if self.visited.len() >= MAX_MODULE_VISITS || self.work >= MAX_INDEX_WORK {
+            self.truncated = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn parse(&mut self, file: &Path) -> Option<Rc<ParsedFile>> {
+        if let Some(parsed) = self.parsed.get(file) {
+            return Some(Rc::clone(parsed));
+        }
+        use std::io::Read;
+        let remaining = MAX_PARSE_BYTES - self.parsed_bytes;
+        let input = std::fs::File::open(file).ok()?;
+        if input.metadata().ok()?.len() > remaining as u64 {
+            self.truncated = true;
+            return None;
+        }
+        let mut source = String::new();
+        input.take(remaining as u64 + 1).read_to_string(&mut source).ok()?;
+        let size = source.len();
+        if size > remaining {
+            self.truncated = true;
+            return None;
+        }
+        self.parsed_bytes += size;
+        let parsed = Rc::new(match syn::parse_file(&source) {
+            Ok(ast) => ParsedFile::Syn(ast),
+            Err(_) => {
+                let mut parser = tree_sitter::Parser::new();
+                parser.set_language(&tree_sitter_rust::LANGUAGE.into()).ok()?;
+                let tree = parser.parse(&source, None)?;
+                ParsedFile::Tolerant { source, tree }
+            }
+        });
+        if self.parsed.len() < 2048 && size <= MAX_PARSE_CACHE_BYTES - self.cached_bytes {
+            self.cached_bytes += size;
+            self.parsed.insert(file.to_owned(), Rc::clone(&parsed));
+        }
+        Some(parsed)
+    }
 }
 
 #[cfg(feature = "project-discovery")]
@@ -67,10 +141,18 @@ impl RustSourceResolver {
     pub fn resolve_files_many<'a>(&self, symbols: impl IntoIterator<Item = &'a str>)
         -> BTreeMap<String, Vec<PathBuf>>
     {
+        self.resolve_files_many_with_status(symbols).0
+    }
+
+    /// As above, also report whether an indexing bound omitted work.
+    pub fn resolve_files_many_with_status<'a>(&self, symbols: impl IntoIterator<Item = &'a str>)
+        -> (BTreeMap<String, Vec<PathBuf>>, bool)
+    {
         let symbols: BTreeSet<_> = symbols.into_iter().collect();
-        if symbols.is_empty() { return BTreeMap::new(); }
+        if symbols.is_empty() { return (BTreeMap::new(), false); }
         let mut context = ScanContext { source_files: self.sources.clone(), ..Default::default() };
         for root in &self.roots {
+            if context.expansion_exhausted() { break; }
             scan_file(&root.path, &[root.crate_name.replace('-', "_")], &mut context);
         }
         // Prefer shallower paths and conventional module roots. Any module
@@ -79,11 +161,12 @@ impl RustSourceResolver {
         files.sort_by_key(|file| (file.components().count(), !matches!(file.file_stem().and_then(|stem| stem.to_str()), Some("lib" | "main" | "mod"))));
         for file in files {
             if context.visited_files.contains(file) { continue; }
+            if context.expansion_exhausted() { break; }
             let module = inferred_module(file);
             scan_file(file, &module, &mut context);
         }
         expand_aliases(&mut context);
-        symbols.into_iter().map(|symbol| {
+        let matches = symbols.into_iter().map(|symbol| {
             let query: Vec<_> = symbol.split("::").collect();
             let files = if query.iter().any(|part| part.is_empty()) {
                 Vec::new()
@@ -91,7 +174,8 @@ impl RustSourceResolver {
                 select_files(&context, &query).into_iter().collect()
             };
             (symbol.to_owned(), files)
-        }).collect()
+        }).collect();
+        (matches, context.truncated)
     }
 }
 
@@ -118,9 +202,14 @@ fn inferred_module(file: &Path) -> Vec<String> {
 }
 
 fn expand_aliases(context: &mut ScanContext) {
-    for _ in 0..context.aliases.len().saturating_add(1) {
+    'passes: for _ in 0..context.aliases.len().saturating_add(1) {
         let mut changed = false;
         for (alias, target) in &context.aliases {
+            if context.work >= MAX_INDEX_WORK {
+                context.truncated = true;
+                break 'passes;
+            }
+            context.work += 1;
             if let Some(files) = context.definitions.get(target).cloned() {
                 let entry = context.definitions.entry(alias.clone()).or_default();
                 let before = entry.len();
@@ -142,8 +231,11 @@ fn select_files(context: &ScanContext, query: &[&str]) -> BTreeSet<PathBuf> {
             selected.extend(files.iter().cloned());
         }
     }
+    let alias_targets: BTreeSet<_> = context.aliases.iter()
+        .filter(|(alias, _)| matching_types.contains(*alias))
+        .map(|(_, target)| target).collect();
     for (name, path) in &context.implementations {
-        if matching_types.contains(name) || (matching_types.is_empty() && suffix_matches(name, query)) || context.aliases.iter().any(|(alias, target)| matching_types.contains(alias) && target == name) {
+        if matching_types.contains(name) || (matching_types.is_empty() && suffix_matches(name, query)) || alias_targets.contains(name) {
             selected.insert(path.clone());
         }
     }
@@ -159,14 +251,16 @@ fn scan_file(file: &Path, module: &[String], context: &mut ScanContext) {
     let Ok(file) = file.canonicalize() else { return };
     // Module names grow on recursive #[path] references; only the active
     // physical-file chain detects cycles without dropping valid sibling aliases.
-    const MAX_MODULE_DEPTH: usize = 64;
-    if module.len() > MAX_MODULE_DEPTH || context.active_files.contains(&file)
-        || !context.source_files.contains(&file) { return; }
+    if context.active_files.contains(&file) || !context.source_files.contains(&file) { return; }
+    if module.len() > MAX_MODULE_DEPTH {
+        context.truncated = true;
+        return;
+    }
+    if context.expansion_exhausted() { return; }
     if !context.visited.insert((file.clone(), module.to_vec())) { return; }
     context.visited_files.insert(file.clone());
-    let Ok(source) = std::fs::read_to_string(&file) else { return };
+    let Some(parsed) = context.parse(&file) else { return };
     context.active_files.insert(file.clone());
-    let ast = syn::parse_file(&source);
     // Rust's module lookup base differs between lib.rs/mod.rs and foo.rs.
     let parent = file.parent().unwrap_or(Path::new("."));
     let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("");
@@ -175,17 +269,19 @@ fn scan_file(file: &Path, module: &[String], context: &mut ScanContext) {
     } else {
         parent.join(stem)
     };
-    match ast {
-        Ok(ast) => scan_items(&ast.items, &file, &child_dir, module, context),
-        Err(_) => scan_tolerant(&source, &file, &child_dir, module, context),
+    match parsed.as_ref() {
+        ParsedFile::Syn(ast) => scan_items(&ast.items, &file, &child_dir, module, context),
+        ParsedFile::Tolerant { source, tree } =>
+            scan_tolerant_node(tree.root_node(), source.as_bytes(), &file, &child_dir, module, context),
     }
     context.active_files.remove(&file);
 }
 
 fn scan_items(items: &[Item], file: &Path, child_dir: &Path, module: &[String], context: &mut ScanContext) {
     for item in items {
+        if !context.index_step(module) { break; }
         match item {
-            Item::Use(u) => collect_use(&u.tree, module, &[], &mut context.aliases),
+            Item::Use(u) => collect_use(&u.tree, module, &[], context),
             Item::Struct(s) => add_def(module, &s.ident.to_string(), file, &mut context.definitions),
             Item::Enum(s) => add_def(module, &s.ident.to_string(), file, &mut context.definitions),
             Item::Union(s) => add_def(module, &s.ident.to_string(), file, &mut context.definitions),
@@ -236,6 +332,7 @@ fn scan_items(items: &[Item], file: &Path, child_dir: &Path, module: &[String], 
                         };
                         let resolved = context.aliases.get(&resolved).cloned().unwrap_or(resolved);
                         for item in &imp.items {
+                            if !context.index_step(module) { break; }
                             let name = match item {
                                 syn::ImplItem::Fn(item) => Some(item.sig.ident.to_string()),
                                 syn::ImplItem::Const(item) => Some(item.ident.to_string()),
@@ -256,25 +353,26 @@ fn scan_items(items: &[Item], file: &Path, child_dir: &Path, module: &[String], 
 
 fn collect_use(
     tree: &UseTree, module: &[String], prefix: &[String],
-    aliases: &mut BTreeMap<Vec<String>, Vec<String>>,
+    context: &mut ScanContext,
 ) {
+    if !context.index_step(module) { return; }
     match tree {
         UseTree::Path(p) => {
             let mut next = prefix.to_vec();
             next.push(p.ident.to_string());
-            collect_use(&p.tree, module, &next, aliases);
+            collect_use(&p.tree, module, &next, context);
         }
         UseTree::Name(n) => {
             let mut path = prefix.to_vec();
             path.push(n.ident.to_string());
-            register_alias(module, &path, &n.ident.to_string(), aliases);
+            register_alias(module, &path, &n.ident.to_string(), &mut context.aliases);
         }
         UseTree::Rename(r) => {
             let mut path = prefix.to_vec();
             path.push(r.ident.to_string());
-            register_alias(module, &path, &r.rename.to_string(), aliases);
+            register_alias(module, &path, &r.rename.to_string(), &mut context.aliases);
         }
-        UseTree::Group(g) => for item in &g.items { collect_use(item, module, prefix, aliases); },
+        UseTree::Group(g) => for item in &g.items { collect_use(item, module, prefix, context); },
         UseTree::Glob(_) => {}
     }
 }
@@ -306,19 +404,12 @@ fn add_def(module: &[String], name: &str, file: &Path, defs: &mut BTreeMap<Vec<S
     defs.entry(full).or_default().insert(file.to_path_buf());
 }
 
-/// Recover declarations and external modules from syntactically incomplete files.
-/// Normal, fully parseable files continue through syn for precise impl/alias handling.
-fn scan_tolerant(source: &str, file: &Path, child_dir: &Path, module: &[String], context: &mut ScanContext) {
-    let mut parser = tree_sitter::Parser::new();
-    if parser.set_language(&tree_sitter_rust::LANGUAGE.into()).is_err() { return; }
-    let Some(tree) = parser.parse(source, None) else { return };
-    scan_tolerant_node(tree.root_node(), source.as_bytes(), file, child_dir, module, context);
-}
-
+// Recover module-level declarations from syntactically incomplete files.
 fn scan_tolerant_node(
     node: tree_sitter::Node<'_>, source: &[u8], file: &Path, child_dir: &Path,
     module: &[String], context: &mut ScanContext,
 ) {
+    if !context.index_step(module) { return; }
     let kind = node.kind();
     let definition = matches!(kind, "struct_item" | "enum_item" | "union_item" | "trait_item" | "function_item" | "type_item" | "const_item" | "static_item");
     if definition
@@ -332,7 +423,7 @@ fn scan_tolerant_node(
         if let Ok(text) = node.utf8_text(source)
             && let Ok(item) = syn::parse_str::<syn::ItemUse>(text)
         {
-            collect_use(&item.tree, module, &[], &mut context.aliases);
+            collect_use(&item.tree, module, &[], context);
         }
     }
     if kind == "impl_item" {

@@ -72,17 +72,27 @@ flowchart TD
   notes is represented by the richer record, not combined with another error.
 - Rust protects external module traversal against active physical-file
   cycles and bounds qualified module traversal to 64 components. The same
-  physical file may still be indexed under separate non-cyclic module aliases.
+  physical file may still be indexed under separate noncyclic module aliases.
+  A total of 16,384 qualified file visits and 262,144 indexing steps (items,
+  import nodes and alias expansion steps) bounds alias branching as well as
+  depth. A per-scan parse cache holds up to 2,048 files and 4 MiB of
+  source text by input size, with a 64 MiB total parsing input budget.
+  There is no persisted index.
 
 ## Source inventory and limits
 
 Discovery is read-only and bounded: up to 256 observed directory anchors,
-16,384 directory entries and depth 12 from discovered roots. Directory
-entries are processed in sorted order. A directory that cannot fit within
+depth 12 from discovered roots and two independent 16,384 directory-entry
+budgets. The project and compiler-reported source roots are traversed first;
+observed or selected build roots and conventional `build`, `target` and
+`out` subdirectories are deferred to a separate generated-output queue.
+Generated sources and dependency records are still eligible for enrichment,
+but a large output directory cannot exhaust the source discovery budget.
+Directory entries are processed in sorted order. A directory that cannot fit within
 the remaining entry budget is omitted instead of choosing an arbitrary
 filesystem-ordered subset. `SourceInventory::discovery_truncated()`
-indicates an anchor, entry or depth limit; it does not assert completeness
-when false. Explicit source paths and candidate sources can still be
+indicates an anchor, entry, depth or compilation-database byte limit; it does
+not assert completeness when false. Explicit source paths and candidate sources can still be
 missing. C/C++ compilation database entries are read through a common
 parser for both the standalone resolver and diagnostic inventory, including
 relative directory paths interpreted relative to the database. Only directory
@@ -91,12 +101,23 @@ and file fields are read as evidence, never command strings.
 Existing dependency artifacts are bounded (32 MiB per file, 64 MiB total
 per dependency matching pass). Symbols are selected with a 32 MiB source
 budget and 2 MiB maximum per source file within inventory queries; locations
-and observed dependencies are preferred. Rust and C/C++ dependency records
+and observed dependencies are preferred, followed by project sources and
+then generated output sources. Rust and C/C++ dependency records
 are flat compilation-unit evidence. Java import closure is partial.
 All dependency results have `complete: false`; candidate uniqueness is
 limited to the observed, selected sources. There is no persisted global
 index or new build-system query. The standalone optional project adapters
-retain their original discovery behavior.
+retain their own discovery behavior (the Rust indexing bounds also protect
+the Cargo adapter).
+
+Known bound exhaustion is propagated as the optional
+`Diagnostic.enrichment_truncated` flag across the affected batch. It is
+omitted in JSON when false, and missing values deserialize as false. The
+existing `dependencies.complete: false` contract is independent of this
+flag. Neither a false flag nor an empty candidate list proves exhaustive
+semantic resolution. The map-only lookup APIs remain available; their
+`resolve_symbols_with_status` and `resolve_files_many_with_status`
+counterparts return the same map plus an explicit truncation boolean.
 
 ## Module map
 

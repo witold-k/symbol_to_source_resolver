@@ -282,8 +282,8 @@ pub(super) fn parse(program: &str, inventories: &Inventories, stdout: &str, stde
             d.line, d.column, d.severity.clone(), d.message.clone(), unit.clone(), d.backtrace.clone(),
         )))
         .unzip();
-    let dependencies = inventory.cpp_dependencies(&units.iter().flatten().cloned().collect());
-    enrichment::assign_dependencies(&mut result, units, &dependencies);
+    let (dependencies, truncated) = inventory.cpp_dependencies_with_status(&units.iter().flatten().cloned().collect());
+    enrichment::assign_dependencies(&mut result, units, &dependencies, truncated);
     for diagnostic in result.iter_mut().filter(|d| d.severity == "error") {
         if let Some(name) = symbol_query(&diagnostic.message) {
             diagnostic.symbols.push(DiagnosticSymbol { name, candidate_files: Vec::new() });
