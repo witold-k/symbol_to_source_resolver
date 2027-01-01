@@ -4,6 +4,7 @@
 //! Resolve source-code symbols using a selectable language/build-system backend.
 
 pub mod cargo_rust;
+pub mod diagnostics;
 pub mod compile_commands_clang;
 pub mod maven_java;
 pub mod source_inventory;

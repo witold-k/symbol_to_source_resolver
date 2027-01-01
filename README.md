@@ -158,3 +158,72 @@ or unresolved imports are not guessed. Wildcard package imports, implicit
 same-package references, generated or external classpaths and semantic
 binding are not fully analyzed. All results are explicitly incomplete; missing
 evidence does not prove that there are no dependencies.
+
+## Unified compiler diagnostics
+
+Applications that have already captured compiler output, such as
+[build-wrapper](https://github.com/witold-k/build-wrapper), can use a single
+read-only API to parse and enrich messages:
+
+```rust
+use std::path::Path;
+use symbol_to_source_resolver::diagnostics::{DiagnosticInput, ParseOptions, parse};
+
+let diagnostics = parse(
+    DiagnosticInput {
+        cwd: Path::new("/path/to/project"),
+        program: "g++",
+        args: &[],
+        stdout: "",
+        stderr: "main.cpp:7:2: error: invalid expression",
+    },
+    ParseOptions::default(),
+);
+
+assert_eq!(diagnostics[0].severity, "error");
+assert_eq!(diagnostics[0].line, Some(7));
+assert_eq!(diagnostics[0].column, Some(2));
+```
+
+The parser accepts observed arguments and effective working directory as
+evidence; it does not change them, execute commands, request metadata, or
+generate dependency records. Capture policy, Cargo message-format flags,
+build-stage labels, exit codes, live streaming and report publication remain
+the caller's responsibility. The new serializable `Diagnostic` model has no
+build-stage field. Existing source-resolution and dependency APIs are
+unchanged.
+
+Supported captured formats:
+
+- **Rust/Cargo:** newline-delimited Cargo compiler-message JSON on stdout,
+  spans, diagnostics and nested notes, macro expansion and definition chains,
+  and textual rustc compiler-panic frames.
+- **C/C++:** GCC/Clang-style file/line/column messages on either stream,
+  severity and warning codes, include stacks, template instantiations and macro
+  notes, related notes, GNU/LLVM undefined-reference messages.
+- **Java:** Maven and plain javac diagnostics, caret columns where known,
+  symbol/location notes and compiler or annotation-processor exception stacks.
+
+`ParseOptions::default()` recognizes both Cargo JSON and textual diagnostics.
+Set `cargo_json` or `text` to false to disable the corresponding formats.
+Malformed or unrelated output is ignored; compiler stack traces are not
+application/test exceptions. Related notes and GCC/Clang context retain their
+ordering and are not associated across unrelated output. Identical C/C++
+diagnostics with distinct backtraces remain separate. Results are ordered as
+Cargo JSON, textual Rust compiler panics, C/C++, then Java, rather than a
+reconstructed chronology across stdout and stderr.
+
+A source inventory is discovered lazily only for recognized diagnostics.
+C/C++ and Java share it; Rust may require separate crate-root and stream
+evidence. Reported source filenames, optional resolved absolute paths and
+locations, ordered backtrace frames, nested notes and bounded symbol
+candidates are preserved. Unknown files or positions remain unknown; a
+candidate symbol file never replaces a compiler-reported location. Dependency
+evidence is taken only from existing local records and is explicitly
+incomplete (see the source-inventory section above). This is compiler-output
+interpretation, not a compiler or semantic analyzer.
+
+Regression tests exercise the standalone parser with captured mixed-language
+output, nested backtraces, note association, unresolved paths and dependency
+and symbol enrichment. The build-wrapper integration tests exercise actual
+compiler output and the existing stage-scoped report schema.
