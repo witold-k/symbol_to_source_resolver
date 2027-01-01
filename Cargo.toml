@@ -3,10 +3,14 @@ name = "symbol_to_source_resolver"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+default = ["project-discovery"]
+project-discovery = ["dep:cargo_metadata", "dep:fsscanner"]
+
 [dependencies]
-cargo_metadata = "0.23"
+cargo_metadata = { version = "0.23", optional = true }
 syn = { version = "3", features = ["full", "visit"] }
-fsscanner = { git = "https://github.com/witold-k/fsscanner", rev = "cb034d15865d20b5102c6ec5a12f8944e2e11058" }
+fsscanner = { git = "https://github.com/witold-k/fsscanner", rev = "cb034d15865d20b5102c6ec5a12f8944e2e11058", optional = true }
 
 tree-sitter = "0.27"
 tree-sitter-java = "0.23"

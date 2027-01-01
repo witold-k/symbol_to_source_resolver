@@ -38,21 +38,12 @@ impl CompileCommandsClangResolver {
     pub fn new(project_dir: impl AsRef<Path>) -> Result<Self, CompileCommandsClangError> {
         let root = project_dir.as_ref();
         let db = if root.is_file() { root.to_path_buf() } else { root.join("compile_commands.json") };
-        let entries: serde_json::Value = serde_json::from_slice(&std::fs::read(&db)?)?;
-        let entries = entries.as_array().ok_or(CompileCommandsClangError::InvalidDatabase)?;
+        let entries = crate::source_inventory::compilation_database::entries(&db, &std::fs::read(&db)?)?;
         let mut sources = BTreeSet::new();
         for entry in entries {
-            let (Some(file), Some(directory)) = (
-                entry.get("file").and_then(|v| v.as_str()),
-                entry.get("directory").and_then(|v| v.as_str()),
-            ) else { continue };
-            let base = Path::new(directory);
-            let base = if base.is_absolute() { base.to_path_buf() } else {
-                db.parent().unwrap_or(Path::new(".")).join(base)
-            };
-            let path = Path::new(file);
-            let path = if path.is_absolute() { path.to_path_buf() } else { base.join(path) };
-            if let Ok(path) = path.canonicalize() { sources.insert(path); }
+            if let Some(file) = entry.file
+                && let Ok(path) = entry.directory.join(file).canonicalize()
+            { sources.insert(path); }
         }
         // Headers are absent from most compilation databases. Discover project-local
         // headers independently, without preprocessing or invoking the compiler.
@@ -74,7 +65,7 @@ impl CompileCommandsClangResolver {
     {
         let sources = sources.into_iter().filter_map(|path| {
             let path = path.as_ref();
-            if !is_source(path) { return None; }
+            crate::source_inventory::cpp_language(path)?;
             let path = path.canonicalize().ok()?;
             path.is_file().then_some(path)
         }).collect();
@@ -97,17 +88,25 @@ impl CompileCommandsClangResolver {
         let mut results: BTreeMap<String, Vec<PathBuf>> = symbols.into_iter()
             .map(|symbol| (symbol.to_owned(), Vec::new())).collect();
         if results.is_empty() { return results; }
+        let mut c = tree_sitter::Parser::new();
+        let mut cpp = tree_sitter::Parser::new();
+        let c_ready = c.set_language(&tree_sitter_c::LANGUAGE.into()).is_ok();
+        let cpp_ready = cpp.set_language(&tree_sitter_cpp::LANGUAGE.into()).is_ok();
         for file in &self.sources {
             let Ok(source) = std::fs::read_to_string(file) else { continue };
-            let cpp = !matches!(file.extension().and_then(|s| s.to_str()), Some("c" | "i"));
-            let mut parser = tree_sitter::Parser::new();
-            let language = if cpp { tree_sitter_cpp::LANGUAGE.into() } else { tree_sitter_c::LANGUAGE.into() };
-            if parser.set_language(&language).is_err() { continue; }
+            let parser = if matches!(file.extension().and_then(|s| s.to_str()), Some("c" | "i")) {
+                if !c_ready { continue; }
+                &mut c
+            } else {
+                if !cpp_ready { continue; }
+                &mut cpp
+            };
             let Some(tree) = parser.parse(&source, None) else { continue };
+            let definitions = declarations(tree.root_node(), source.as_bytes());
             for (symbol, matches) in &mut results {
                 let query: Vec<&str> = symbol.split("::").collect();
                 if !query.iter().any(|s| s.is_empty())
-                    && contains_symbol(tree.root_node(), source.as_bytes(), &[], &query)
+                    && definitions.iter().any(|name| suffix_matches(name, &query))
                 {
                     matches.push(file.clone());
                 }
@@ -117,14 +116,6 @@ impl CompileCommandsClangResolver {
     }
 
 }
-fn is_source(path: &Path) -> bool {
-    matches!(path.extension().and_then(|s| s.to_str()), Some(
-        "c" | "i" | "C" | "cc" | "cp" | "cpp" | "cxx" | "c++" | "ii" |
-        "h" | "H" | "hpp" | "hxx" | "hh" | "h++" | "inc" | "inl" |
-        "ipp" | "tpp" | "tcc" | "ixx" | "cppm"
-    ))
-}
-
 fn collect_headers(root: &Path, sources: &mut BTreeSet<PathBuf>) {
     let mut pending = vec![root.to_path_buf()];
     while let Some(dir) = pending.pop() {
@@ -147,7 +138,10 @@ fn collect_headers(root: &Path, sources: &mut BTreeSet<PathBuf>) {
     }
 }
 
-fn contains_symbol(node: tree_sitter::Node<'_>, source: &[u8], scope: &[String], query: &[&str]) -> bool {
+fn declarations(root: tree_sitter::Node<'_>, source: &[u8]) -> BTreeSet<Vec<String>> {
+    let mut names = BTreeSet::new();
+    let mut stack = vec![(root, Vec::<String>::new())];
+    while let Some((node, scope)) = stack.pop() {
     let kind = node.kind();
     let mut nested = scope.to_vec();
     if matches!(kind, "namespace_definition" | "class_specifier" | "struct_specifier" | "union_specifier" | "enum_specifier")
@@ -156,7 +150,7 @@ fn contains_symbol(node: tree_sitter::Node<'_>, source: &[u8], scope: &[String],
     {
         let parts: Vec<String> = name.split("::").map(str::to_owned).collect();
         nested.extend(parts);
-        if suffix_matches(&nested, query) { return true; }
+        names.insert(nested.clone());
     }
     if matches!(kind, "function_definition" | "declaration" | "field_declaration" | "type_definition" | "alias_declaration" | "enumerator") {
         let mut cursor = node.walk();
@@ -166,16 +160,17 @@ fn contains_symbol(node: tree_sitter::Node<'_>, source: &[u8], scope: &[String],
             if let Some(name) = declarator_name(declarator, source) {
                 let mut full = scope.to_vec();
                 full.extend(name.split("::").map(str::to_owned));
-                if suffix_matches(&full, query) { return true; }
+                names.insert(full);
             }
         }
     }
-    let child_scope = if matches!(kind, "namespace_definition" | "class_specifier" | "struct_specifier" | "union_specifier" | "enum_specifier") { &nested } else { scope };
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        if contains_symbol(child, source, child_scope, query) { return true; }
+        let child_scope = if matches!(kind, "namespace_definition" | "class_specifier" | "struct_specifier" | "union_specifier" | "enum_specifier") { &nested } else { &scope };
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            stack.push((child, child_scope.clone()));
+        }
     }
-    false
+    names
 }
 fn declarator_name(node: tree_sitter::Node<'_>, source: &[u8]) -> Option<String> {
     if matches!(node.kind(), "identifier" | "field_identifier" | "type_identifier" | "qualified_identifier" | "scoped_identifier") {

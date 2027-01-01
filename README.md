@@ -1,8 +1,39 @@
 # symbol_to_source_resolver
 
-Resolve source symbols to source files. Rust/Cargo has an initial
-implementation; Maven/Java has initial type discovery; compile_commands/Clang
-has an experimental C/C++ implementation.
+A Rust library for syntactic Rust, C/C++ and Java symbol-to-source lookup,
+read-only dependency evidence and unified compiler diagnostics. The library
+does not implement a compiler, semantic language server or build system.
+
+## Architecture and feature profiles
+
+```mermaid
+flowchart TD
+    OUTPUT["Captured Rust / C/C++ / Java compiler output"] --> PARSE["Compiler diagnostics parser"]
+    PARSE --> INVENTORY["Bounded source inventory"]
+    INVENTORY --> FACTS["Source-only language analysis"]
+    INVENTORY --> RECORDS["Existing dependency records"]
+    FACTS --> REPORT["Stage-free diagnostic records / candidates"]
+    RECORDS --> REPORT
+    ADAPTERS["Optional Cargo / Maven project discovery"] --> FACTS
+    EXPLICIT["Explicit source paths"] --> FACTS
+```
+
+See [Architecture and source-analysis contract](docs/architecture.md) for
+module boundaries, the diagnostic lifecycle and discovery limits.
+
+The default `project-discovery` feature retains all existing project-aware
+APIs: `CargoRustResolver`, `MavenJavaResolver::new` and the top-level
+`Resolver` facade. Cargo metadata and filesystem-scanner dependencies are
+optional. For consumers such as [build-wrapper](https://github.com/witold-k/build-wrapper),
+disable default features to use source-only diagnostics and lookup:
+
+```toml
+symbol_to_source_resolver = { git = "https://github.com/witold-k/symbol_to_source_resolver", default-features = false }
+```
+
+The explicit source resolvers, C/C++ compilation database constructor,
+source inventory and compiler parsing remain available. No Cargo metadata,
+Maven, javac or other tool is launched by these source-only APIs.
 
 ## Rust usage
 
@@ -101,7 +132,7 @@ name is invented. Results are syntactic candidates, not compiler bindings.
 interfaces, enums and records. Uses `fsscanner` to find `src/main/java` and
 `src/test/java` files, including nested modules, excluding `target`. No Maven
 subprocess is launched. This is syntactic matching, not Java compiler name
-resolution; imports, inheritance and overload resolution are not yet supported. Methods,
+resolution; inheritance and overload resolution are not supported. Explicit import dependencies are separately resolved from shared declaration/import facts. Methods,
 fields and nested types are indexed syntactically. Use
 `MavenJavaResolver::from_sources(paths)` for Meson, direct javac, generated
 sources or arbitrary source roots, and `resolve_files_many` for batches.
@@ -146,7 +177,7 @@ with the working directory, existing command arguments and captured output.
 The resolver performs bounded, read-only discovery, resolves reported paths,
 and batches symbol queries for C/C++, Rust and Java. Cargo locations use
 `resolve_cargo_path` with the reported manifest and target context. No build,
-metadata command or compiler is started by these APIs.
+metadata command or compiler is started by these APIs. Discovery uses deterministic directory traversal and exposes `discovery_truncated()` for anchor, entry or depth limit exhaustion; results are always scoped to observed sources.
 
 `cpp_dependencies` reads existing Make-style depfiles and Ninja v4 logs;
 `rust_dependencies` accepts records with the absolute matching crate root.
@@ -208,13 +239,12 @@ Supported captured formats:
 Set `cargo_json` or `text` to false to disable the corresponding formats.
 Malformed or unrelated output is ignored; compiler stack traces are not
 application/test exceptions. Related notes and GCC/Clang context retain their
-ordering and are not associated across unrelated output. Identical C/C++
-diagnostics with distinct backtraces remain separate. Results are ordered as
+ordering and are not associated across unrelated output. Identical C/C++ headers with distinct backtraces and Java headers with distinct related notes or caret positions remain separate. Java context is completed before deduplication; abbreviated Maven summaries with the same symbol and matching note prefix retain the richer diagnostic. Results are ordered as
 Cargo JSON, textual Rust compiler panics, C/C++, then Java, rather than a
 reconstructed chronology across stdout and stderr.
 
 A source inventory is discovered lazily only for recognized diagnostics.
-C/C++ and Java share it; Rust may require separate crate-root and stream
+C/C++ and Java share it; Java import and symbol matching reuse parsed source facts (including comments in package declarations). Rust module traversal guards against circular physical-file references without dropping valid sibling aliases. Rust may require separate crate-root and stream
 evidence. Reported source filenames, optional resolved absolute paths and
 locations, ordered backtrace frames, nested notes and bounded symbol
 candidates are preserved. Unknown files or positions remain unknown; a

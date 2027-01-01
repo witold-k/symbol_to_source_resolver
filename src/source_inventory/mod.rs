@@ -41,6 +41,8 @@ pub struct FileDependencies {
     pub evidence: Vec<PathBuf>,
 }
 
+pub(crate) mod compilation_database;
+mod depfile;
 mod inventory;
 mod java_dependencies;
 mod ninja_deps;

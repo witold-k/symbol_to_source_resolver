@@ -4,98 +4,25 @@
 //! Cargo-based Rust source discovery (syntactic, not compiler name resolution).
 
 use crate::SymbolResolver;
-use fsscanner::fsscanner_base::collect_files_fast;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use syn::{Item, Type, UseTree};
-use std::process::Command;
 
 #[derive(Default)]
 struct ScanContext {
     source_files: BTreeSet<PathBuf>,
     visited: BTreeSet<(PathBuf, Vec<String>)>,
+    active_files: BTreeSet<PathBuf>,
     visited_files: BTreeSet<PathBuf>,
     definitions: BTreeMap<Vec<String>, BTreeSet<PathBuf>>,
     implementations: Vec<(Vec<String>, PathBuf)>,
     aliases: BTreeMap<Vec<String>, Vec<String>>,
 }
 
-pub struct CargoRustResolver {
-    project_dir: PathBuf,
-    expand_macros: bool,
-}
-
-impl CargoRustResolver {
-    pub fn new(project_dir: impl AsRef<Path>) -> Result<Self, cargo_metadata::Error> {
-        let project_dir = project_dir.as_ref().to_path_buf();
-        cargo_metadata::MetadataCommand::new().current_dir(&project_dir).no_deps().exec()?;
-        Ok(Self { project_dir, expand_macros: false })
-    }
-
-    /// Enables optional macro expansion. Disabled by default to avoid launching
-    /// additional builds for ordinary symbol misses.
-    pub fn with_macro_expansion(mut self, enabled: bool) -> Self {
-        self.expand_macros = enabled;
-        self
-    }
-
-    /// Returns sorted, unique source files defining or implementing the requested symbol.
-    /// Qualified queries are matched by suffix (e.g. `mod::Thing`).
-    pub fn resolve_files(&self, symbol: &str) -> Result<Vec<PathBuf>, cargo_metadata::Error> {
-        let metadata = cargo_metadata::MetadataCommand::new()
-            .current_dir(&self.project_dir).no_deps().exec()?;
-        let query: Vec<&str> = symbol.split("::").collect();
-        if query.iter().any(|part| part.is_empty()) {
-            return Ok(Vec::new());
-        }
-        let mut context = ScanContext::default();
-        for package in &metadata.packages {
-            if !metadata.workspace_members.contains(&package.id) { continue; }
-            for target in &package.targets {
-                let root = target.src_path.as_std_path();
-                // Discover Rust sources through fsscanner; module traversal below
-                // determines which discovered files belong to each module.
-                let mut discovered = Vec::new();
-                if let Some(parent) = root.parent() {
-                    collect_files_fast(parent, "rs", &mut discovered);
-                }
-                context.source_files.extend(discovered.into_iter().filter_map(|path| path.canonicalize().ok()));
-                let crate_name = target.name.replace('-', "_");
-                let prefix = vec![crate_name];
-                scan_file(root, &prefix, &mut context);
-            }
-        }
-
-        expand_aliases(&mut context);
-        let mut selected = select_files(&context, &query);
-        // cargo-expand can expose macro-generated declarations, but its output
-        // does not preserve reliable source locations. Use the target root as a
-        // conservative candidate only when no source match was found.
-        if self.expand_macros && selected.is_empty() {
-            for package in &metadata.packages {
-                if !metadata.workspace_members.contains(&package.id) { continue; }
-                for target in &package.targets {
-                    let output = Command::new("cargo")
-                        .arg("expand").arg("--lib")
-                        .current_dir(package.manifest_path.as_std_path().parent().unwrap_or(Path::new(".")))
-                        .output();
-                    if let Ok(output) = output
-                        && output.status.success()
-                        && let Ok(expanded) = syn::parse_file(&String::from_utf8_lossy(&output.stdout)) {
-                                let mut expanded_context = ScanContext::default();
-                                scan_items(&expanded.items, target.src_path.as_std_path(), Path::new("."),
-                                    &[target.name.replace('-', "_")], &mut expanded_context);
-                                if expanded_context.definitions.keys().any(|p| suffix_matches(p, &query))
-                                    || expanded_context.implementations.iter().any(|(p, _)| suffix_matches(p, &query)) {
-                                    selected.insert(target.src_path.as_std_path().to_path_buf());
-                                }
-                        }
-                }
-            }
-        }
-        Ok(selected.into_iter().collect())
-    }
-}
+#[cfg(feature = "project-discovery")]
+mod project;
+#[cfg(feature = "project-discovery")]
+pub use project::CargoRustResolver;
 
 /// A compiler-provided crate root and crate name. Optional, but lets the
 /// source-only resolver preserve real qualified module paths.
@@ -230,10 +157,15 @@ fn suffix_matches(path: &[String], query: &[&str]) -> bool {
 
 fn scan_file(file: &Path, module: &[String], context: &mut ScanContext) {
     let Ok(file) = file.canonicalize() else { return };
-    if !context.source_files.contains(&file) { return; }
+    // Module names grow on recursive #[path] references; only the active
+    // physical-file chain detects cycles without dropping valid sibling aliases.
+    const MAX_MODULE_DEPTH: usize = 64;
+    if module.len() > MAX_MODULE_DEPTH || context.active_files.contains(&file)
+        || !context.source_files.contains(&file) { return; }
     if !context.visited.insert((file.clone(), module.to_vec())) { return; }
     context.visited_files.insert(file.clone());
     let Ok(source) = std::fs::read_to_string(&file) else { return };
+    context.active_files.insert(file.clone());
     let ast = syn::parse_file(&source);
     // Rust's module lookup base differs between lib.rs/mod.rs and foo.rs.
     let parent = file.parent().unwrap_or(Path::new("."));
@@ -247,6 +179,7 @@ fn scan_file(file: &Path, module: &[String], context: &mut ScanContext) {
         Ok(ast) => scan_items(&ast.items, &file, &child_dir, module, context),
         Err(_) => scan_tolerant(&source, &file, &child_dir, module, context),
     }
+    context.active_files.remove(&file);
 }
 
 fn scan_items(items: &[Item], file: &Path, child_dir: &Path, module: &[String], context: &mut ScanContext) {
@@ -371,14 +304,6 @@ fn add_def(module: &[String], name: &str, file: &Path, defs: &mut BTreeMap<Vec<S
     let mut full = module.to_vec();
     full.push(name.to_owned());
     defs.entry(full).or_default().insert(file.to_path_buf());
-}
-
-impl SymbolResolver for CargoRustResolver {
-    fn resolve(&self, symbol: &str) -> String {
-        self.resolve_files(symbol)
-            .map(|files| files.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n"))
-            .unwrap_or_default()
-    }
 }
 
 /// Recover declarations and external modules from syntactically incomplete files.

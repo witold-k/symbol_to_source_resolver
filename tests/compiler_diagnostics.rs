@@ -301,3 +301,61 @@ fn format_selection_stage_free_schema_and_stream_order() {
     let roundtrip: Diagnostic = serde_json::from_value(json.clone()).unwrap();
     assert_eq!(serde_json::to_value(roundtrip).unwrap(), json);
 }
+
+#[test]
+fn java_finished_diagnostics_deduplicate_without_leaking_details() {
+    let f = Fixture::new();
+    f.file("Main.java", "");
+    let first = "Main.java:3: error: cannot find symbol\n    A a;\n    ^\n  symbol: class A\n  location: class Main\n";
+    let second = "Main.java:3: error: cannot find symbol\n    B b;\n    ^\n  symbol: class B\n  location: class Main\n";
+    let stdout = format!("{first}[INFO] unrelated build output\n  symbol: class Stale\n{second}");
+    let result = f.parse(&stdout, first, ParseOptions::default());
+    assert_eq!(result.len(), 2, "{result:?}");
+    assert_eq!(result[0].column, Some(5));
+    assert_eq!(result[1].column, Some(5));
+    assert_eq!(result[0].symbols.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["A"]);
+    assert_eq!(result[1].symbols.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["B"]);
+    assert!(result.iter().all(|d| d.children.len() == 2 && d.backtrace.len() == 2));
+}
+
+#[test]
+fn java_package_comments_share_import_and_symbol_facts() {
+    let f = Fixture::new();
+    f.file("demo/Main.java", "package demo; import demo.Foo.Inner; class Main {}");
+    f.file("demo/Foo.java", "package /* comment */ demo; class Foo { static class Inner { int count; } }");
+    let result = f.output("demo/Main.java:3: error: cannot find symbol\n  symbol: class demo.Foo.Inner\n");
+    assert_eq!(result.len(), 1);
+    let foo = f.0.join("demo/Foo.java");
+    assert_eq!(result[0].symbols[0].candidate_files, vec![foo.clone()]);
+    assert_eq!(result[0].dependencies.direct, vec![foo]);
+}
+
+#[test]
+fn java_maven_warning_context_and_unprefixed_boundary() {
+    let f = Fixture::new();
+    f.file("Main.java", "");
+    let result = f.output("[WARNING] Main.java:[1,2] first\n[WARNING]   symbol: class A\nunrelated output\n  location: class Stale\n[ERROR] Main.java:[1,2] second\n[ERROR]   symbol: class B\n");
+    assert_eq!(result.len(), 2, "{result:?}");
+    assert_eq!(result[0].severity, "warning");
+    assert_eq!(result[0].children.len(), 1);
+    assert_eq!(result[0].symbols[0].name, "A");
+    assert_eq!(result[1].symbols[0].name, "B");
+}
+
+#[test]
+fn java_maven_abbreviated_replays_keep_full_notes_and_distinct_symbols() {
+    let f = Fixture::new();
+    f.file("Main.java", "");
+    let short = "[ERROR] Main.java:[1,2] cannot find symbol\n[ERROR]   symbol: class A\n";
+    let full = format!("{short}[ERROR]   location: class Main\n");
+    let other = "[ERROR] Main.java:[1,2] cannot find symbol\n[ERROR]   symbol: class B\n[ERROR]   location: class Main\n";
+    let conflicting = format!("{short}[ERROR]   location: class Other\n");
+    for stdout in [format!("{short}{other}{full}{conflicting}"), format!("{full}{other}{short}{conflicting}")] {
+        let result = f.output(&stdout);
+        assert_eq!(result.len(), 3, "{result:?}");
+        assert_eq!(result[0].symbols[0].name, "A");
+        assert_eq!(result[0].children[1].message, "location: class Main");
+        assert_eq!(result[1].symbols[0].name, "B");
+        assert_eq!(result[2].children[1].message, "location: class Other");
+    }
+}

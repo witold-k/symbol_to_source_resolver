@@ -47,3 +47,47 @@ fn java_batch_from_nonstandard_source_roots() {
     assert!(!root.join("pom.xml").exists());
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn rust_module_cycles_stop_but_sibling_aliases_remain_visible() {
+    let root = std::env::temp_dir().join(format!("rust-cycle-inventory-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let lib = root.join("lib.rs");
+    let other = root.join("other.rs");
+    fs::write(&lib, r#"#[path="lib.rs"] mod looping;
+        #[path="other.rs"] mod first;
+        #[path="other.rs"] mod second;
+        pub struct Root;"#).unwrap();
+    fs::write(&other, r#"#[path="lib.rs"] mod back; pub struct Shared;"#).unwrap();
+    let resolver = RustSourceResolver::from_sources([&lib, &other])
+        .with_roots([RustSourceRoot { path: lib.clone(), crate_name: "demo".into() }]);
+    let results = resolver.resolve_files_many(["demo::Root", "demo::first::Shared",
+        "demo::second::Shared", "demo::looping::Root", "demo::first::back::Root"]);
+    assert_eq!(results["demo::Root"], vec![lib.canonicalize().unwrap()]);
+    for query in ["demo::first::Shared", "demo::second::Shared"] {
+        assert_eq!(results[query], vec![other.canonicalize().unwrap()]);
+    }
+    assert!(results["demo::looping::Root"].is_empty());
+    assert!(results["demo::first::back::Root"].is_empty());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn rust_deep_external_module_chain_is_bounded() {
+    let root = std::env::temp_dir().join(format!("rust-deep-inventory-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let paths: Vec<_> = (0..80).map(|i| root.join(format!("m{i}.rs"))).collect();
+    for (i, path) in paths.iter().enumerate() {
+        let module = if i + 1 == paths.len() { String::new() }
+            else { format!("#[path=\"m{}.rs\"] mod next;", i+1) };
+        fs::write(path, format!("{module} pub struct Deep{i};")).unwrap();
+    }
+    let resolver = RustSourceResolver::from_sources(&paths)
+        .with_roots([RustSourceRoot { path: paths[0].clone(), crate_name: "demo".into() }]);
+    let deepest = format!("demo::{}Deep79", "next::".repeat(79));
+    assert!(resolver.resolve_files(&deepest).is_empty());
+    assert_eq!(resolver.resolve_files("demo::next::Deep1"), vec![paths[1].canonicalize().unwrap()]);
+    fs::remove_dir_all(root).unwrap();
+}

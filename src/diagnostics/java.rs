@@ -157,58 +157,86 @@ pub(super) fn parse(inventories: &Inventories, stdout: &str, stderr: &str) -> Ve
     }
     let inventory = inventories.native();
     let mut result = Vec::<Diagnostic>::new();
-    let mut seen = BTreeMap::new();
-    for stream in [stdout, stderr] {
-        let mut previous: Option<usize> = None;
-        for text in stream.lines() {
-            let text = clean(text);
-            if let Some(raw) = diagnostic_line(&text) {
-                let file = inventory.resolve(raw.path);
-                let key = (file.clone(), raw.path.to_owned(), raw.line, raw.column, raw.severity.to_owned(), raw.message.to_owned());
-                if let Some(index) = seen.get(&key) {
-                    previous = Some(*index);
-                    continue;
-                }
-                let index = result.len();
-                previous = Some(index);
-                seen.insert(key, index);
-                let diagnostic = Diagnostic::new(DiagnosticLanguage::Java, "javac", raw.severity, raw.message);
-                result.push(Diagnostic {
-                    file: file.clone(), line: Some(raw.line), column: raw.column,
-                    locations: vec![RawLocation { path: raw.path, line: raw.line, column: raw.column }.resolved(file, true)],
-                    rendered: Some(text),
-                    ..diagnostic
-                });
-            } else if let Some(index) = previous {
-                let detail = unprefix(&text).trim();
-                if detail.starts_with("symbol:") || detail.starts_with("location:") {
-                    let diagnostic = &mut result[index];
-                    if let Some(name) = symbol_name(detail)
-                        && !diagnostic.symbols.iter().any(|symbol| symbol.name == name)
-                    {
-                        diagnostic.symbols.push(DiagnosticSymbol { name, candidate_files: Vec::new() });
-                    }
-                    if !diagnostic.children.iter().any(|note| note.message == detail) {
-                        diagnostic.backtrace.push(DiagnosticFrame::unlocated(Kind::CompilerContext, detail));
-                        diagnostic.children.push(DiagnosticNote {
-                            severity: "note".into(), message: detail.into(), locations: Vec::new(), children: Vec::new(),
-                        });
-                    }
-                } else if detail.starts_with("BUILD FAILURE") || detail.starts_with("BUILD SUCCESS") || detail.is_empty() {
-                    previous = None;
-                } else if detail.starts_with('^') && result[index].column.is_none() {
-                    // Plain javac's caret is often the only column indicator.
-                    // A tab changes the display column, so don't guess.
-                    let original = text.trim_start_matches("| ");
-                    if !original.contains('\t') {
-                        let column = original.chars().take_while(|ch| *ch != '^').count() + 1;
-                        result[index].column = Some(column);
-                        result[index].locations[0].column = column;
-                        result[index].locations[0].column_end = column;
-                    }
+    let mut seen = BTreeMap::<_, Vec<usize>>::new();
+    let mut finish = |diagnostic: Diagnostic| {
+        let key = (diagnostic.file.clone(), diagnostic.locations[0].reported_file.clone(),
+            diagnostic.line, diagnostic.column, diagnostic.severity.clone(), diagnostic.message.clone());
+        let indices = seen.entry(key).or_default();
+        for &index in indices.iter() {
+            let previous = &result[index];
+            if previous.backtrace == diagnostic.backtrace { return; }
+            // Maven repeats compiler messages in its failure summary, often
+            // omitting trailing location notes. Retain the richer record only
+            // for a clearly identical symbol and prefix of its context.
+            // Never combine distinct symbol names or conflicting notes.
+            let maven = |d: &Diagnostic| d.rendered.as_ref().is_some_and(|line| line.contains(".java:["));
+            if maven(previous) && maven(&diagnostic) && !diagnostic.symbols.is_empty()
+                && previous.symbols.iter().map(|s| &s.name).eq(diagnostic.symbols.iter().map(|s| &s.name))
+            {
+                if previous.backtrace.starts_with(&diagnostic.backtrace) { return; }
+                if diagnostic.backtrace.starts_with(&previous.backtrace) {
+                    result[index] = diagnostic;
+                    return;
                 }
             }
         }
+        indices.push(result.len());
+        result.push(diagnostic);
+    };
+    for stream in [stdout, stderr] {
+        let mut current: Option<Diagnostic> = None;
+        let mut lines = stream.lines().map(clean).peekable();
+        while let Some(text) = lines.next() {
+            if let Some(raw) = diagnostic_line(&text) {
+                if let Some(previous) = current.take() { finish(previous); }
+                let file = inventory.resolve(raw.path);
+                current = Some(Diagnostic {
+                    file: file.clone(), line: Some(raw.line), column: raw.column,
+                    locations: vec![RawLocation { path: raw.path, line: raw.line, column: raw.column }.resolved(file, true)],
+                    rendered: Some(text.clone()),
+                    ..Diagnostic::new(DiagnosticLanguage::Java, "javac", raw.severity, raw.message)
+                });
+                continue;
+            }
+            let Some(diagnostic) = current.as_mut() else { continue };
+            let detail = unprefix(&text).trim();
+            let log = text.trim_start().strip_prefix("| ").unwrap_or(text.trim_start()).trim_start();
+            if log.starts_with("[INFO]") || log.starts_with("[DEBUG]") {
+                if let Some(previous) = current.take() { finish(previous); }
+                continue;
+            }
+            if detail.starts_with("symbol:") || detail.starts_with("location:") {
+                if let Some(name) = symbol_name(detail)
+                    && !diagnostic.symbols.iter().any(|symbol| symbol.name == name)
+                {
+                    diagnostic.symbols.push(DiagnosticSymbol { name, candidate_files: Vec::new() });
+                }
+                if !diagnostic.children.iter().any(|note| note.message == detail) {
+                    diagnostic.backtrace.push(DiagnosticFrame::unlocated(Kind::CompilerContext, detail));
+                    diagnostic.children.push(DiagnosticNote {
+                        severity: "note".into(), message: detail.into(), locations: Vec::new(), children: Vec::new(),
+                    });
+                }
+            } else if detail.starts_with('^') {
+                if diagnostic.column.is_none() {
+                    // Plain javac's caret is often the only column indicator.
+                    let original = text.trim_start_matches("| ");
+                    if !original.contains('\t') {
+                        let column = original.chars().take_while(|ch| *ch != '^').count() + 1;
+                        diagnostic.column = Some(column);
+                        diagnostic.locations[0].column = column;
+                        diagnostic.locations[0].column_end = column;
+                    }
+                }
+            } else if !detail.is_empty() && !log.starts_with('[')
+                && lines.peek().is_some_and(|next| unprefix(next).starts_with('^'))
+            {
+                // javac prints its source excerpt immediately before the caret.
+            } else if let Some(previous) = current.take() {
+                finish(previous);
+            }
+        }
+        if let Some(previous) = current { finish(previous); }
     }
     for stream in [stdout, stderr] {
         for trace in compiler_traces(stream, inventory) {
@@ -218,8 +246,11 @@ pub(super) fn parse(inventories: &Inventories, stdout: &str, stderr: &str) -> Ve
         }
     }
     let files: Vec<_> = result.iter().map(|d| d.file.clone()).collect();
-    let dependencies = inventory.java_dependencies(&files.iter().flatten().cloned().collect());
+    let names = result.iter().flat_map(|d| d.symbols.iter().map(|s| s.name.clone())).collect();
+    let (dependencies, matches) = inventory.java_enrichment(&files.iter().flatten().cloned().collect(), &names);
     enrichment::assign_dependencies(&mut result, files, &dependencies);
-    enrichment::resolve_symbols(inventory, DiagnosticLanguage::Java, &mut result, vec![]);
+    for symbol in result.iter_mut().flat_map(|d| &mut d.symbols) {
+        symbol.candidate_files = matches.get(&symbol.name).cloned().unwrap_or_default();
+    }
     result
 }

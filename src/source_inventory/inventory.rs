@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Witold Kaminski
 
-use super::{DependencyScope, FileDependencies, SourceLanguage, ninja_deps};
+use super::{DependencyScope, FileDependencies, SourceLanguage, ninja_deps, depfile::depfile_records, compilation_database};
+use crate::maven_java::analysis::JavaAnalysis;
 use crate::{cargo_rust::{RustSourceResolver, RustSourceRoot}, compile_commands_clang::CompileCommandsClangResolver, maven_java::MavenJavaResolver};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
@@ -58,13 +59,11 @@ fn read(path: &Path) -> Option<Vec<u8>> {
     (bytes.len() as u64 <= MAX_FILE_BYTES).then_some(bytes)
 }
 
-fn add_base(bases: &mut Vec<PathBuf>, cwd: &Path, path: &Path) {
-    if bases.len() >= 256 {
-        return;
-    }
+fn add_base(bases: &mut Vec<PathBuf>, cwd: &Path, path: &Path, truncated: &mut bool) {
     let path = absolute(cwd, path);
     if path.is_dir() && !bases.contains(&path) {
-        bases.push(path);
+        if bases.len() >= 256 { *truncated = true; }
+        else { bases.push(path); }
     }
 }
 
@@ -81,6 +80,7 @@ pub struct SourceInventory {
     bases: Vec<PathBuf>,
     artifacts: Vec<PathBuf>,
     sources: BTreeSet<PathBuf>,
+    truncated: bool,
 }
 
 impl SourceInventory {
@@ -99,28 +99,29 @@ impl SourceInventory {
 
     pub fn discover_with_roots(cwd: &Path, args: &[String], stdout: &str, stderr: &str, roots: &[PathBuf]) -> Self {
         let cwd = std::path::absolute(cwd).unwrap_or_else(|_| cwd.to_owned());
+        let mut truncated = false;
         let mut bases = Vec::new();
-        add_base(&mut bases, &cwd, &cwd);
+        add_base(&mut bases, &cwd, &cwd, &mut truncated);
         for pair in args.windows(2) {
             if matches!(pair[0].as_str(), "--build" | "--output-folder" | "-C" | "-B" | "--test-dir" | "--target-dir") {
-                add_base(&mut bases, &cwd, Path::new(&pair[1]));
+                add_base(&mut bases, &cwd, Path::new(&pair[1]), &mut truncated);
             }
         }
         for arg in args {
             if let Some(path) = arg.strip_prefix("--output-folder=") {
-                add_base(&mut bases, &cwd, Path::new(path));
+                add_base(&mut bases, &cwd, Path::new(path), &mut truncated);
             }
         }
         for line in stdout.lines().chain(stderr.lines()) {
             if let Some(path) = directory(line) {
-                add_base(&mut bases, &cwd, Path::new(path));
+                add_base(&mut bases, &cwd, Path::new(path), &mut truncated);
             }
         }
         for name in ["build", "target", "out"] {
-            add_base(&mut bases, &cwd, Path::new(name));
+            add_base(&mut bases, &cwd, Path::new(name), &mut truncated);
         }
         for root in roots {
-            add_base(&mut bases, &cwd, root);
+            add_base(&mut bases, &cwd, root, &mut truncated);
         }
         let mut queue: VecDeque<_> = bases.iter().rev().map(|path| (path.clone(), 0)).collect();
         let mut visited = BTreeSet::new();
@@ -128,13 +129,23 @@ impl SourceInventory {
         let mut sources = BTreeSet::new();
         let mut count = 0;
         while let Some((dir, depth)) = queue.pop_front() {
-            if !visited.insert(dir.clone()) || depth > 12 || count >= MAX_FILES {
+            if !visited.insert(dir.clone()) { continue; }
+            if depth > 12 || count >= MAX_FILES {
+                truncated = true;
                 continue;
             }
             let Ok(entries) = fs::read_dir(&dir) else { continue };
-            for entry in entries.flatten() {
-                count += 1;
-                if count > MAX_FILES { break; }
+            // Do not select an arbitrary subset based on filesystem iteration
+            // order. If a directory cannot fit, omit it and record truncation.
+            let mut entries: Vec<_> = entries.take(MAX_FILES - count + 1).collect();
+            if entries.len() > MAX_FILES - count {
+                truncated = true;
+                count = MAX_FILES;
+                continue;
+            }
+            count += entries.len();
+            entries.sort_by_key(|entry| entry.as_ref().ok().map(|entry| entry.file_name()));
+            for entry in entries.into_iter().flatten() {
                 let path = entry.path();
                 let Ok(kind) = entry.file_type() else { continue };
                 if kind.is_dir() {
@@ -150,30 +161,24 @@ impl SourceInventory {
                         // Only the recorded compiler working directories, not
                         // command strings (which are never executed).
                         if let Some(bytes) = read(&path)
-                            && let Ok(entries) = serde_json::from_slice::<Vec<serde_json::Value>>(&bytes)
+                            && let Ok(entries) = compilation_database::entries(&path, &bytes)
                         {
                             for entry in entries {
-                                if let Some(dir) = entry.get("directory").and_then(|v| v.as_str())
-                                    && Path::new(dir).is_absolute()
-                                {
-                                    add_base(&mut bases, &cwd, Path::new(dir));
-                                    if let Some(file) = entry.get("file").and_then(|v| v.as_str()) {
-                                        let file = absolute(Path::new(dir), Path::new(file));
-                                        if cpp_language(&file).is_some() {
-                                            sources.insert(file);
-                                        }
-                                    }
+                                add_base(&mut bases, &cwd, &entry.directory, &mut truncated);
+                                if let Some(file) = entry.file {
+                                    let file = absolute(&entry.directory, &file);
+                                    if cpp_language(&file).is_some() { sources.insert(file); }
                                 }
                             }
                         }
                     } else if name == ".ninja_deps" || path.extension().is_some_and(|ext| ext == "d") {
                         artifacts.push(path);
                         if name == ".ninja_deps" {
-                            add_base(&mut bases, &cwd, &dir);
+                            add_base(&mut bases, &cwd, &dir, &mut truncated);
                         }
                     }
                     if matches!(name.to_str(), Some("build.ninja" | "Makefile" | "CMakeCache.txt")) {
-                        add_base(&mut bases, &cwd, &dir);
+                        add_base(&mut bases, &cwd, &dir, &mut truncated);
                     }
                 }
             }
@@ -189,8 +194,12 @@ impl SourceInventory {
         }
         artifacts.sort();
         artifacts.dedup();
-        Self { bases, artifacts, sources }
+        Self { bases, artifacts, sources, truncated }
     }
+
+    /// Whether an anchor, directory-entry or depth bound stopped discovery.
+    /// Even a non-truncated inventory is not an exhaustive compiler index.
+    pub fn discovery_truncated(&self) -> bool { self.truncated }
 
     pub fn resolve(&self, reported: &str) -> Option<PathBuf> {
         if reported.is_empty() || reported.starts_with('<') { return None; }
@@ -236,7 +245,24 @@ impl SourceInventory {
     /// Syntactic Java dependency evidence, independent of Maven/javac.
     pub fn java_dependencies(&self, files: &BTreeSet<PathBuf>) -> BTreeMap<PathBuf, FileDependencies> {
         if files.is_empty() { return BTreeMap::new(); }
-        super::java_dependencies::dependencies(&self.symbol_sources(files.clone(), is_java), files)
+        let Ok(mut analysis) = JavaAnalysis::new() else { return BTreeMap::new(); };
+        super::java_dependencies::dependencies(&mut analysis, &self.symbol_sources(files.clone(), is_java), files)
+    }
+
+    /// Reuse parsed Java facts across dependency and symbol enrichment while
+    /// retaining the original independent source selection budgets.
+    pub(crate) fn java_enrichment(&self, files: &BTreeSet<PathBuf>, queries: &BTreeSet<String>)
+        -> (BTreeMap<PathBuf, FileDependencies>, BTreeMap<String, Vec<PathBuf>>)
+    {
+        let Ok(mut analysis) = JavaAnalysis::new() else { return Default::default(); };
+        let dependencies = if files.is_empty() { BTreeMap::new() } else {
+            super::java_dependencies::dependencies(&mut analysis, &self.symbol_sources(files.clone(), is_java), files)
+        };
+        let symbols = if queries.is_empty() { BTreeMap::new() } else {
+            let preferred = files.iter().cloned().chain(dependencies.values().flat_map(|d| d.transitive.iter().cloned())).collect();
+            analysis.resolve(self.symbol_sources(preferred, is_java).iter(), queries)
+        };
+        (dependencies, symbols)
     }
 
     /// Resolve a batch within the bounded inventory, preferring diagnostic
@@ -322,55 +348,5 @@ impl SourceInventory {
                 evidence: evidence.into_iter().collect(),
             }))
         }).collect()
-    }
-}
-
-/// Parse the dependency side of Make rules, preserving escaped spaces,
-/// hashes, dollar signs and line continuations. Empty -MP rules contribute
-/// no dependencies. No shell evaluation or make expansion.
-fn depfile_records(input: &str) -> Vec<Vec<String>> {
-    let joined = input.replace("\\\r\n", " ").replace("\\\n", " ");
-    let mut records = Vec::new();
-    for line in joined.lines() {
-        let mut escaped = false;
-        let mut separator = None;
-        for (i, ch) in line.char_indices() {
-            if escaped { escaped = false; continue; }
-            if ch == '\\' { escaped = true; continue; }
-            if ch == ':' && line[i + 1..].chars().next().is_none_or(char::is_whitespace) {
-                separator = Some(i + 1);
-                break;
-            }
-        }
-        let Some(start) = separator else { continue };
-        let mut words = Vec::new();
-        let mut word = String::new();
-        let mut chars = line[start..].chars().peekable();
-        while let Some(ch) = chars.next() {
-            match ch {
-                '#' => break,
-                '\\' if chars.peek().is_some_and(|c| c.is_whitespace() || matches!(c, '#' | '\\' | ':')) => {
-                    word.push(chars.next().unwrap());
-                }
-                '$' if chars.peek() == Some(&'$') => { chars.next(); word.push('$'); }
-                c if c.is_whitespace() => {
-                    if !word.is_empty() { words.push(std::mem::take(&mut word)); }
-                }
-                c => word.push(c),
-            }
-        }
-        if !word.is_empty() { words.push(word); }
-        if !words.is_empty() { records.push(words); }
-    }
-    records
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn escaped_depfiles_and_phony_rules() {
-        let data = "obj.o: src/main.c include/a\\ b.h \\\n include/hash\\#x.h include/$$x.h\na\\ b.h:\n";
-        assert_eq!(depfile_records(data), vec![vec!["src/main.c", "include/a b.h", "include/hash#x.h", "include/$x.h"]]);
     }
 }

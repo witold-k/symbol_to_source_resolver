@@ -1,0 +1,119 @@
+# Architecture and source-analysis contract
+
+[Back to README](../README.md)
+
+This is a Rust library for interpreting compiler messages and locating
+syntactic source candidates. It is not a compiler, language server, build
+system or semantic name resolver.
+
+## Library layers
+
+```mermaid
+flowchart TD
+    CLIENT["Captured compiler output + cwd + args"] --> PARSE["diagnostics::parse"]
+    PARSE --> RUST["Cargo JSON / rustc traces"]
+    PARSE --> CPP["GCC / Clang context"]
+    PARSE --> JAVA["Maven / javac context"]
+    RUST --> ENRICH["Read-only enrichment"]
+    CPP --> ENRICH
+    JAVA --> ENRICH
+    ENRICH --> INVENTORY["Bounded source inventory"]
+    INVENTORY --> RECORDS["Existing depfiles / Ninja logs / compilation DB"]
+    INVENTORY --> ANALYSIS["Source-only language analysis"]
+    ANALYSIS --> RS["Rust: syn + Tree-sitter fallback"]
+    ANALYSIS --> CC["C/C++: Tree-sitter"]
+    ANALYSIS --> JJ["Java: shared declaration and import facts"]
+    RECORDS --> RESULT["Stage-free diagnostics / file candidates"]
+    RS --> RESULT
+    CC --> RESULT
+    JJ --> RESULT
+    PROJECT["Optional project-discovery feature"] --> CARGO["Cargo metadata / optional macro expansion"]
+    PROJECT --> MAVEN["Maven-layout filesystem discovery"]
+    CARGO --> RS
+    MAVEN --> JJ
+```
+
+The optional project adapters are default-on for existing standalone API
+consumers. With `default-features = false`, the Cargo project adapter,
+Maven project-directory constructor, and project-selection facade are absent.
+Explicit `RustSourceResolver`, `MavenJavaResolver::from_sources`,
+`CompileCommandsClangResolver`, the inventory and diagnostics parser remain
+available. Neither `cargo_metadata` nor `fsscanner` is compiled by the
+source-only profile. The C/C++ compilation database constructor requires
+neither dependency and stays available.
+
+## Capture and enrichment
+
+```mermaid
+flowchart TD
+    INPUT["Compiler stdout and stderr"] --> FORMAT{"Recognized diagnostic format?"}
+    FORMAT -->|No| EMPTY["No diagnostic / no discovery"]
+    FORMAT -->|Yes| DETAIL["Extract locations, severity, context, notes"]
+    DETAIL --> FINISH["Finish and associate diagnostic records"]
+    FINISH --> INVENTORY["Discover bounded source evidence lazily"]
+    INVENTORY --> DEP["Resolve observed file dependencies"]
+    DEP --> SYMBOLS["Batch syntactic symbol candidates"]
+    SYMBOLS --> RESULT["Stage-free diagnostic records"]
+```
+
+- Native languages share one lazy inventory; Rust can use separate observed
+  crate roots and stream evidence. Capture streams are not merged into a
+  claimed chronological order.
+- Compiler-reported locations are preserved. Unresolved filenames and columns
+  remain unknown; a syntactic match does not establish a diagnostic location.
+- Java uses one parsed declaration/import index per file within a capture.
+  Exact, unambiguous qualified types are used for explicit import edges.
+  Tolerant suffix matches, including incomplete declarations and members,
+  are used for symbol candidates only. Separate bounded source selections
+  for dependencies and symbols share the parsed facts where they overlap.
+- Java finalizes a diagnostic before deduplicating. Distinct symbol details
+  and caret columns remain separate; unrelated output ends the context. An
+  abbreviated Maven summary with the same symbol and a prefix of the full
+  notes is represented by the richer record, not combined with another error.
+- Rust protects external module traversal against active physical-file
+  cycles and bounds qualified module traversal to 64 components. The same
+  physical file may still be indexed under separate non-cyclic module aliases.
+
+## Source inventory and limits
+
+Discovery is read-only and bounded: up to 256 observed directory anchors,
+16,384 directory entries and depth 12 from discovered roots. Directory
+entries are processed in sorted order. A directory that cannot fit within
+the remaining entry budget is omitted instead of choosing an arbitrary
+filesystem-ordered subset. `SourceInventory::discovery_truncated()`
+indicates an anchor, entry or depth limit; it does not assert completeness
+when false. Explicit source paths and candidate sources can still be
+missing. C/C++ compilation database entries are read through a common
+parser for both the standalone resolver and diagnostic inventory, including
+relative directory paths interpreted relative to the database. Only directory
+and file fields are read as evidence, never command strings.
+
+Existing dependency artifacts are bounded (32 MiB per file, 64 MiB total
+per dependency matching pass). Symbols are selected with a 32 MiB source
+budget and 2 MiB maximum per source file within inventory queries; locations
+and observed dependencies are preferred. Rust and C/C++ dependency records
+are flat compilation-unit evidence. Java import closure is partial.
+All dependency results have `complete: false`; candidate uniqueness is
+limited to the observed, selected sources. There is no persisted global
+index or new build-system query. The standalone optional project adapters
+retain their original discovery behavior.
+
+## Module map
+
+| Module | Responsibility |
+| --- | --- |
+| `diagnostics/` | Rust, C/C++ and Java compiler parsing and enrichment |
+| `cargo_rust/mod.rs` | Pure Rust source index, aliases, impls, tolerant recovery |
+| `cargo_rust/project.rs` | Optional Cargo metadata and macro expansion |
+| `maven_java/analysis.rs` | Shared per-analysis Java declaration/import facts |
+| `maven_java/project.rs` | Optional conventional Maven source discovery |
+| `compile_commands_clang/` | C/C++ candidate lookup |
+| `source_inventory/inventory.rs` | Bounded discovery, path resolution and evidence selection |
+| `source_inventory/compilation_database.rs` | Shared compilation database reader |
+| `source_inventory/depfile.rs`, `ninja_deps.rs` | Read-only native dependency record parsers |
+| `source_inventory/java_dependencies.rs` | Exact import edges and cycle-safe closure |
+
+Test both feature profiles with `cargo test --all-targets` and
+`cargo test --all-targets --no-default-features`. The library is useful
+independently of build-wrapper; captured-output inputs require no compiler or
+build-system subprocess.

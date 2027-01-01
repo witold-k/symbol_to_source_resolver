@@ -70,3 +70,29 @@ fn java_import_closure_is_exact_partial_and_cycle_safe() {
     assert!(!deps.complete);
     assert!(!deps.transitive.contains(&main));
 }
+
+#[test]
+fn relative_compilation_database_shared_by_discovery_and_standalone() {
+    use symbol_to_source_resolver::compile_commands_clang::CompileCommandsClangResolver;
+    let f = Fixture::new("compdb");
+    let file = f.put("inputs/source.cpp", "struct FromDatabase {};");
+    let db = f.put("build/compile_commands.json", r#"[{"directory":"../inputs","file":"source.cpp","command":"not executed"}]"#);
+    let standalone = CompileCommandsClangResolver::new(&db).unwrap();
+    assert_eq!(standalone.resolve_files("FromDatabase"), vec![file.clone()]);
+    let inventory = SourceInventory::discover(&f.0, &[], "", "");
+    assert_eq!(inventory.resolve("source.cpp"), Some(file.clone()));
+    assert_eq!(inventory.resolve_symbols(SourceLanguage::Cpp, BTreeSet::new(),
+        &BTreeSet::from(["FromDatabase".into()]), vec![])["FromDatabase"], vec![file]);
+    assert!(!inventory.discovery_truncated());
+}
+
+#[test]
+fn discovery_reports_depth_truncation() {
+    let f = Fixture::new("depth");
+    let deep = format!("{}deep.cpp", "nested/".repeat(14));
+    f.put(&deep, "struct Deep {};");
+    let inventory = SourceInventory::discover(&f.0, &[], "", "");
+    assert!(inventory.discovery_truncated());
+    assert!(inventory.resolve_symbols(SourceLanguage::Cpp, BTreeSet::new(),
+        &BTreeSet::from(["Deep".into()]), vec![])["Deep"].is_empty());
+}
