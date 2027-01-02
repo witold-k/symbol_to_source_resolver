@@ -96,3 +96,56 @@ fn discovery_reports_depth_truncation() {
     assert!(inventory.resolve_symbols(SourceLanguage::Cpp, BTreeSet::new(),
         &BTreeSet::from(["Deep".into()]), vec![])["Deep"].is_empty());
 }
+
+#[test]
+fn explicit_output_roots_and_directory_anchors_preserve_source_priority() {
+    let f = Fixture::new("source-anchors");
+    let source = f.put("src/definition.cpp", "struct FromSource {};");
+    let generated = f.put("aaa-output/nested/generated.cpp", "struct FromOutput {};");
+    for i in 0..16_385 {
+        fs::File::create(f.0.join(format!("aaa-output/{i}.tmp"))).unwrap();
+    }
+    let notice = format!("make: Entering directory '{}'\nmake: Entering directory '{}'",
+        f.0.join("src").display(), generated.parent().unwrap().display());
+    for args in [
+        vec!["-C".into(), "src".into(), "--build".into(), "aaa-output".into()],
+        vec!["-C".into(), "src".into(), "--target-dir=aaa-output".into()],
+    ] {
+        let inventory = SourceInventory::discover(&f.0, &args, "", &notice);
+        assert!(inventory.discovery_truncated());
+        assert_eq!(inventory.resolve("definition.cpp"), Some(source.clone()));
+        let matches = inventory.resolve_symbols(SourceLanguage::Cpp, BTreeSet::new(),
+            &BTreeSet::from(["FromSource".into(), "FromOutput".into()]), vec![]);
+        assert_eq!(matches["FromSource"], vec![source.clone()]);
+        assert!(matches["FromOutput"].is_empty(), "nested output anchor must not jump the source queue");
+    }
+    fs::remove_dir_all(f.0.join("aaa-output")).unwrap();
+    let generated = f.put("aaa-output/nested/generated.cpp", "struct FromOutput {};");
+    let inventory = SourceInventory::discover(&f.0, &["--build".into(), "aaa-output".into()], "", &notice);
+    assert!(!inventory.discovery_truncated());
+    assert_eq!(inventory.resolve_symbols(SourceLanguage::Cpp, BTreeSet::new(),
+        &BTreeSet::from(["FromOutput".into()]), vec![])["FromOutput"], vec![generated]);
+}
+
+#[test]
+fn absolute_dependency_records_ignore_anchors_but_mixed_records_remain_ambiguous() {
+    let f = Fixture::new("absolute-records");
+    let main = f.put("src/main.cpp", "");
+    let header = f.put("include/common.hpp", "");
+    let artifact = f.put("build/main.d", &format!("main.o: {} {}\n", main.display(), header.display()));
+    let other = f.put("other/include/common.hpp", "");
+    let notice = format!("make: Entering directory '{}'", f.0.join("other").display());
+    let units = BTreeSet::from([main.clone()]);
+    let dependencies = SourceInventory::discover(&f.0, &[], "", &notice).cpp_dependencies(&units);
+    assert_eq!(dependencies[&main].transitive, vec![header.clone()]);
+    assert_eq!(dependencies[&main].evidence, vec![artifact.clone()]);
+    let conflicting = f.put("build/conflicting.d", &format!("main.o: {} {}\n", main.display(), other.display()));
+    assert!(SourceInventory::discover(&f.0, &[], "", &notice).cpp_dependencies(&units).is_empty());
+    fs::remove_file(conflicting).unwrap();
+
+    // Although the translation unit is absolute, the relative header can
+    // resolve against either observed working directory. Do not guess.
+    fs::write(&artifact, format!("main.o: {} include/common.hpp\n", main.display())).unwrap();
+    assert!(other.is_file());
+    assert!(SourceInventory::discover(&f.0, &[], "", &notice).cpp_dependencies(&units).is_empty());
+}

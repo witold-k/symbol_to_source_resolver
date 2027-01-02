@@ -178,13 +178,17 @@ The resolver performs bounded, read-only discovery, resolves reported paths,
 and batches symbol queries for C/C++, Rust and Java. Cargo locations use
 `resolve_cargo_path` with the reported manifest and target context. No build,
 metadata command or compiler is started by these APIs. Discovery traverses source roots before generated output roots, with separate
-entry budgets. `discovery_truncated()` reports discovery safety limits;
+entry budgets. Observed directory notices inside ordinary source trees
+remain source anchors, rather than automatically becoming output roots.
+`discovery_truncated()` reports discovery safety limits;
 `resolve_symbols_with_status()` adds indexing and source selection limits to
 its candidate map. Results remain scoped to observed sources.
 
 `cpp_dependencies` reads existing Make-style depfiles and Ninja v4 logs;
 `rust_dependencies` accepts records with the absolute matching crate root.
 Both return flat compilation-unit evidence, rejecting conflicting records.
+Fully absolute depfile records are resolved only once; relative paths
+retain the directory-anchor ambiguity checks.
 `java_dependencies` indexes exact qualified declarations and follows
 unambiguous explicit imports (including static imports) through local Java
 files, returning direct and transitive paths. Cycles are handled and ambiguous

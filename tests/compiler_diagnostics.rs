@@ -369,13 +369,16 @@ fn oversized_build_directory_does_not_hide_project_sources() {
     for i in 0..16_385 {
         fs::File::create(f.0.join(format!("build/{i}.tmp"))).unwrap();
     }
-    let diagnostics = f.output("src/main.cpp:1:15: error: 'missing' was not declared in this scope\n");
-    assert_eq!(diagnostics.len(), 1);
-    let d = &diagnostics[0];
-    assert!(d.enrichment_truncated);
-    assert_eq!(d.symbols[0].candidate_files, vec![f.0.join("src/definition.cpp")]);
-    assert_eq!(d.file, Some(f.0.join("src/main.cpp")));
-    assert_eq!(serde_json::to_value(d).unwrap()["enrichment_truncated"], true);
+    let error = "src/main.cpp:1:15: error: 'missing' was not declared in this scope\n";
+    for output in [error.to_owned(), format!("make: Entering directory '{}'\n{error}", f.0.join("src").display())] {
+        let diagnostics = f.output(&output);
+        assert_eq!(diagnostics.len(), 1);
+        let d = &diagnostics[0];
+        assert!(d.enrichment_truncated);
+        assert_eq!(d.symbols[0].candidate_files, vec![f.0.join("src/definition.cpp")]);
+        assert_eq!(d.file, Some(f.0.join("src/main.cpp")));
+        assert_eq!(serde_json::to_value(d).unwrap()["enrichment_truncated"], true);
+    }
     fs::remove_dir_all(f.0.join("build")).unwrap();
     let complete = f.output("src/main.cpp:1:15: error: 'missing' was not declared in this scope\n");
     assert!(!complete[0].enrichment_truncated);

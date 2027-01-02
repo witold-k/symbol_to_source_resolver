@@ -84,8 +84,12 @@ flowchart TD
 Discovery is read-only and bounded: up to 256 observed directory anchors,
 depth 12 from discovered roots and two independent 16,384 directory-entry
 budgets. The project and compiler-reported source roots are traversed first;
-observed or selected build roots and conventional `build`, `target` and
+explicitly selected output roots and conventional `build`, `target` and
 `out` subdirectories are deferred to a separate generated-output queue.
+Observed working-directory anchors within a source tree retain source
+priority unless they are inside a known output root. External anchors are
+searched with the secondary budget; a directory notice or `-C` argument
+alone does not identify generated output.
 Generated sources and dependency records are still eligible for enrichment,
 but a large output directory cannot exhaust the source discovery budget.
 Directory entries are processed in sorted order. A directory that cannot fit within
@@ -103,7 +107,10 @@ per dependency matching pass). Symbols are selected with a 32 MiB source
 budget and 2 MiB maximum per source file within inventory queries; locations
 and observed dependencies are preferred, followed by project sources and
 then generated output sources. Rust and C/C++ dependency records
-are flat compilation-unit evidence. Java import closure is partial.
+are flat compilation-unit evidence. Entirely absolute depfile records are
+resolved once, regardless of the number of directory anchors; relative
+or mixed records still check all applicable anchors for ambiguity. Ninja
+records retain their recorded build-directory context. Java import closure is partial.
 All dependency results have `complete: false`; candidate uniqueness is
 limited to the observed, selected sources. There is no persisted global
 index or new build-system query. The standalone optional project adapters

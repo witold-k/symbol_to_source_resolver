@@ -10,6 +10,9 @@ use std::path::{Component, Path, PathBuf};
 
 fn is_rust(path: &Path) -> bool { path.extension().is_some_and(|ext| ext == "rs") }
 fn is_java(path: &Path) -> bool { path.extension().is_some_and(|ext| ext == "java") }
+fn conventional_output(name: &std::ffi::OsStr) -> bool {
+    matches!(name.to_str(), Some("build" | "target" | "out"))
+}
 
 const MAX_FILES: usize = 16_384;
 type SymbolMatches = BTreeMap<String, Vec<PathBuf>>;
@@ -79,6 +82,17 @@ pub(super) fn directory(line: &str) -> Option<&str> {
     Path::new(text).is_absolute().then_some(text)
 }
 
+/// Absolute records are independent of all observed working directories.
+fn dependency_bases<'a>(bases: &'a [PathBuf], artifact: &'a Path, ninja: bool, record: &[String]) -> Vec<&'a Path> {
+    if ninja {
+        artifact.parent().into_iter().collect()
+    } else if record.iter().all(|path| Path::new(path).is_absolute()) {
+        vec![Path::new("")]
+    } else {
+        bases.iter().map(PathBuf::as_path).collect()
+    }
+}
+
 pub struct SourceInventory {
     bases: Vec<PathBuf>,
     artifacts: Vec<PathBuf>,
@@ -111,14 +125,20 @@ impl SourceInventory {
             add_base(&mut bases, &cwd, root, &mut truncated);
         }
         let source_root_count = bases.len();
-        for pair in args.windows(2) {
-            if matches!(pair[0].as_str(), "--build" | "--output-folder" | "-C" | "-B" | "--test-dir" | "--target-dir") {
-                add_base(&mut bases, &cwd, Path::new(&pair[1]), &mut truncated);
-            }
-        }
-        for arg in args {
-            if let Some(path) = arg.strip_prefix("--output-folder=") {
-                add_base(&mut bases, &cwd, Path::new(path), &mut truncated);
+        // A path anchor is evidence for resolving relative filenames, not
+        // evidence that the directory contains generated output. In particular,
+        // recursive make can enter a normal source directory.
+        let mut output_roots = BTreeSet::new();
+        const OUTPUT_OPTIONS: &[&str] = &["--build", "--output-folder", "-B", "--test-dir", "--target-dir"];
+        for (flag, path) in args.windows(2).map(|pair| (pair[0].as_str(), pair[1].as_str()))
+            .chain(args.iter().filter_map(|arg| arg.split_once('=')))
+        {
+            if flag == "-C" || OUTPUT_OPTIONS.contains(&flag) {
+                let path = absolute(&cwd, Path::new(path));
+                add_base(&mut bases, &cwd, &path, &mut truncated);
+                if flag != "-C" && bases[source_root_count..].contains(&path) {
+                    output_roots.insert(path);
+                }
             }
         }
         for line in stdout.lines().chain(stderr.lines()) {
@@ -129,8 +149,25 @@ impl SourceInventory {
         for name in ["build", "target", "out"] {
             add_base(&mut bases, &cwd, Path::new(name), &mut truncated);
         }
-        let secondary_roots: BTreeSet<_> = bases[source_root_count..].iter().cloned().collect();
-        let mut primary: VecDeque<_> = bases[..source_root_count].iter().map(|path| (path.clone(), 0)).collect();
+        let source_roots = &bases[..source_root_count];
+        let mut primary: VecDeque<_> = source_roots.iter().map(|path| (path.clone(), 0)).collect();
+        let mut secondary_roots = BTreeSet::new();
+        for path in &bases[source_root_count..] {
+            // Anchors inside a source tree retain source priority unless the
+            // relative path crosses a conventional or explicitly selected
+            // output root. External anchors keep their separate budget.
+            let in_source_tree = source_roots.iter().any(|root| {
+                path.strip_prefix(root).is_ok_and(|relative| {
+                    !relative.components().any(|part| conventional_output(part.as_os_str()))
+                        && !output_roots.iter().any(|output| output.starts_with(root) && path.starts_with(output))
+                })
+            });
+            if in_source_tree {
+                primary.push_back((path.clone(), 0));
+            } else {
+                secondary_roots.insert(path.clone());
+            }
+        }
         let mut secondary: VecDeque<_> = secondary_roots.iter().map(|path| (path.clone(), 0)).collect();
         let mut visited = BTreeSet::new();
         let mut artifacts = Vec::new();
@@ -171,7 +208,7 @@ impl SourceInventory {
                 if kind.is_dir() {
                     if !matches!(entry.file_name().to_str(), Some(".git" | ".pixi" | ".build-wrapper-cache" | "node_modules" | ".svn" | ".hg" | "downloads" | "sstate-cache")) {
                         if generated || secondary_roots.contains(&path)
-                            || matches!(entry.file_name().to_str(), Some("build" | "target" | "out"))
+                            || conventional_output(&entry.file_name())
                         {
                             secondary.push_back((path, depth + 1));
                         } else {
@@ -379,11 +416,7 @@ impl SourceInventory {
                 if !source.file_name().is_some_and(|name| names.contains(name)) {
                     continue;
                 }
-                let bases: Vec<&Path> = if ninja {
-                    artifact.parent().into_iter().collect()
-                } else {
-                    self.bases.iter().map(PathBuf::as_path).collect()
-                };
+                let bases = dependency_bases(&self.bases, artifact, ninja, &record);
                 for base in bases {
                     let unit = absolute(base, source);
                     if !units.contains(&unit) { continue; }
@@ -415,5 +448,23 @@ impl SourceInventory {
             }))
         }).collect();
         (dependencies, truncated)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_relative_depfiles_need_all_directory_anchors() {
+        let cwd = std::env::current_dir().unwrap();
+        let bases: Vec<_> = (0..201).map(|i| cwd.join(format!("anchor{i}"))).collect();
+        let artifact = cwd.join("build/main.d");
+        let absolute = vec![cwd.join("src/main.cpp").to_string_lossy().into_owned(), cwd.join("include/header.h").to_string_lossy().into_owned()];
+        assert_eq!(dependency_bases(&bases, &artifact, false, &absolute), [Path::new("")]);
+        let mut mixed = absolute;
+        mixed[1] = "include/header.h".into();
+        assert_eq!(dependency_bases(&bases, &artifact, false, &mixed).len(), bases.len());
+        assert_eq!(dependency_bases(&bases, &artifact, true, &mixed), [artifact.parent().unwrap()]);
     }
 }
