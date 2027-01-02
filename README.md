@@ -1,15 +1,17 @@
 # symbol_to_source_resolver
 
 A Rust library for syntactic Rust, C/C++ and Java symbol-to-source lookup,
-read-only dependency evidence and unified compiler diagnostics. The library
+read-only dependency evidence and unified compiler diagnostics, including
+Yosys Verilog/SystemVerilog output. The library
 does not implement a compiler, semantic language server or build system.
 
 ## Architecture and feature profiles
 
 ```mermaid
 flowchart TD
-    OUTPUT["Captured Rust / C/C++ / Java compiler output"] --> PARSE["Compiler diagnostics parser"]
+    OUTPUT["Captured Rust / C/C++ / Java / Yosys compiler output"] --> PARSE["Compiler diagnostics parser"]
     PARSE --> INVENTORY["Bounded source inventory"]
+    PARSE -->|Unlocated Yosys messages| REPORT
     INVENTORY --> FACTS["Source-only language analysis"]
     INVENTORY --> RECORDS["Existing dependency records"]
     FACTS --> REPORT["Stage-free diagnostic records / candidates"]
@@ -245,17 +247,26 @@ Supported captured formats:
   notes, related notes, GNU/LLVM undefined-reference messages.
 - **Java:** Maven and plain javac diagnostics, caret columns where known,
   symbol/location notes and compiler or annotation-processor exception stacks.
+- **Verilog/SystemVerilog (Yosys):** source-located errors, warnings and notes
+  from either stream, including `file.sv:line: ERROR: ...`, embedded
+  `at file.sv:line` locations and messages with explicit columns. Native
+  unlocated errors/warnings need Yosys command or log evidence. The language
+  value is `system_verilog` for HDL files (`.v`, `.vh`, `.sv`, `.svh`);
+  `compiler` is `yosys`. Related notes retain their reported locations.
+  Unknown positions remain null; missing columns in location records are zero.
+  HDL symbol lookup, dependency reconstruction and semantic elaboration are
+  not implemented. Dependency scope is unavailable.
 
 `ParseOptions::default()` recognizes both Cargo JSON and textual diagnostics.
 Set `cargo_json` or `text` to false to disable the corresponding formats.
 Malformed or unrelated output is ignored; compiler stack traces are not
 application/test exceptions. Related notes and GCC/Clang context retain their
 ordering and are not associated across unrelated output. Identical C/C++ headers with distinct backtraces and Java headers with distinct related notes or caret positions remain separate. Java context is completed before deduplication; abbreviated Maven summaries with the same symbol and matching note prefix retain the richer diagnostic. Results are ordered as
-Cargo JSON, textual Rust compiler panics, C/C++, then Java, rather than a
+Cargo JSON, textual Rust compiler panics, C/C++, Java, then Yosys, rather than a
 reconstructed chronology across stdout and stderr.
 
 A source inventory is discovered lazily only for recognized diagnostics.
-C/C++ and Java share it; Java import and symbol matching reuse parsed source facts (including comments in package declarations). Rust module traversal guards against circular physical-file references without
+C/C++, Java and source-located Yosys messages share it; Java import and symbol matching reuse parsed source facts (including comments in package declarations). Rust module traversal guards against circular physical-file references without
 dropping valid sibling aliases. It also bounds qualified module visits and
 indexing work and reuses a bounded per-query parse cache, preventing repeated
 noncyclic aliases from expanding without limit. `RustSourceResolver::resolve_files_many_with_status()`

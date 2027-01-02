@@ -404,3 +404,94 @@ fn known_source_and_dependency_byte_limits_are_reported() {
     assert!(diagnostics[0].enrichment_truncated);
     assert!(!diagnostics[0].dependencies.complete);
 }
+
+#[test]
+fn yosys_located_diagnostics_and_related_notes_are_unified() {
+    let f = Fixture::new();
+    f.file("rtl/top.sv", "");
+    f.file("include/defs.svh", "");
+    let stdout = "Yosys 0.46\nWarning: wire 'x' is assigned in a block at rtl/top.sv:2.\n\
+                  Lexer warning: keyword logic (at rtl/top.sv:3) requires -sv!\n";
+    let stderr = "\x1b[31mrtl/top.sv:7: ERROR: syntax error, unexpected TOK_ID\x1b[0m\n\
+                  include/defs.svh:4:2: note: declared here\n\
+                  unrelated output\n\
+                  rtl/top.sv:9:3: error: invalid expression\n\
+                  missing.sv:5: ERROR: unresolved source\n";
+    let diagnostics = f.parse(stdout, stderr, ParseOptions::default());
+    assert_eq!(diagnostics.len(), 5, "{diagnostics:?}");
+    assert!(diagnostics.iter().all(|d| d.language == DiagnosticLanguage::SystemVerilog && d.compiler == "yosys"));
+    for (diagnostic, line) in diagnostics[..2].iter().zip([2, 3]) {
+        assert_eq!(diagnostic.severity, "warning");
+        assert_eq!(diagnostic.file, Some(f.0.join("rtl/top.sv")));
+        assert_eq!(diagnostic.line, Some(line));
+        assert_eq!(diagnostic.column, None);
+    }
+    let error = &diagnostics[2];
+    assert_eq!(error.message, "syntax error, unexpected TOK_ID");
+    assert_eq!(error.file, Some(f.0.join("rtl/top.sv")));
+    assert_eq!(error.line, Some(7));
+    assert_eq!(error.column, None);
+    assert_eq!(error.locations[0].reported_file, "rtl/top.sv");
+    assert_eq!(error.locations[0].column, 0);
+    assert_eq!(error.backtrace.len(), 1);
+    assert_eq!(error.backtrace[0].kind, Kind::RelatedLocation);
+    assert_eq!(error.backtrace[0].file, Some(f.0.join("include/defs.svh")));
+    assert_eq!(error.backtrace[0].line, Some(4));
+    assert_eq!(error.backtrace[0].column, Some(2));
+    assert!(!error.children[0].locations[0].primary);
+    assert_eq!(diagnostics[3].column, Some(3));
+    assert!(diagnostics[3].backtrace.is_empty());
+    assert_eq!(diagnostics[4].file, None);
+    assert_eq!(diagnostics[4].locations[0].reported_file, "missing.sv");
+    let json = serde_json::to_value(error).unwrap();
+    assert_eq!(json["language"], "system_verilog");
+    assert_eq!(json["dependencies"]["scope"], "unavailable");
+    assert_eq!(json["column"], serde_json::Value::Null);
+    assert!(error.symbols.is_empty());
+}
+
+#[test]
+fn yosys_unlocated_errors_require_evidence_and_preserve_missing_positions() {
+    let f = Fixture::new();
+    let output = "ERROR: Module absent not found!\n";
+    assert!(f.output(output).is_empty(), "arbitrary build errors must not be classified as Yosys");
+    for (program, args, stdout) in [
+        ("yosys", vec![], ""),
+        ("pixi", vec!["run".into(), "yosys".into()], ""),
+        ("make", vec![], "1. Executing Verilog-2005 frontend: rtl/top.sv\n"),
+    ] {
+        let diagnostics = parse(
+            DiagnosticInput { cwd: &f.0, program, args: &args, stdout,
+                stderr: &format!("{output}<stdin>:3: ERROR: syntax error\n{output}") },
+            ParseOptions::default(),
+        );
+        assert_eq!(diagnostics.len(), 2, "{diagnostics:?}");
+        assert_eq!(diagnostics[0].severity, "error");
+        assert_eq!(diagnostics[0].file, None);
+        assert_eq!(diagnostics[0].line, None);
+        assert_eq!(diagnostics[0].column, None);
+        assert!(diagnostics[0].locations.is_empty());
+        assert_eq!(diagnostics[1].locations[0].reported_file, "<stdin>");
+        assert_eq!(diagnostics[1].file, None);
+        assert_eq!(diagnostics[1].line, Some(3));
+    }
+}
+
+#[test]
+fn yosys_forwarded_hdl_errors_coexist_with_other_compilers() {
+    let f = Fixture::new();
+    f.file("main.cpp", "");
+    f.file("top.v", "");
+    f.file("Main.java", "");
+    let output = "main.cpp:1:2: error: invalid\n\
+                  top.v:3: ERROR: syntax error\n\
+                  Main.java:4: error: cannot find symbol\n\
+                  ERROR: unrelated build failure\n";
+    let diagnostics = f.output(output);
+    assert_eq!(diagnostics.len(), 3, "{diagnostics:?}");
+    assert_eq!(diagnostics[0].language, DiagnosticLanguage::Cpp);
+    assert_eq!(diagnostics[1].language, DiagnosticLanguage::Java);
+    assert_eq!(diagnostics[2].language, DiagnosticLanguage::SystemVerilog);
+    assert_eq!(diagnostics[2].file, Some(f.0.join("top.v")));
+    assert!(f.parse("", output, ParseOptions { cargo_json: false, text: false }).is_empty());
+}

@@ -13,6 +13,12 @@ pub enum SourceLanguage {
     /// A C-compatible header whose compilation language is not known.
     COrCpp,
     Java,
+    /// Verilog-family HDL diagnostics, including SystemVerilog.
+    SystemVerilog,
+}
+
+pub(crate) fn is_verilog_source(path: &std::path::Path) -> bool {
+    matches!(path.extension().and_then(|ext| ext.to_str()), Some("v" | "vh" | "sv" | "svh"))
 }
 
 /// The granularity of dependency evidence, not the diagnostic location.

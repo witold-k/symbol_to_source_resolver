@@ -14,6 +14,9 @@ flowchart TD
     PARSE --> RUST["Cargo JSON / rustc traces"]
     PARSE --> CPP["GCC / Clang context"]
     PARSE --> JAVA["Maven / javac context"]
+    PARSE --> HDL["Yosys HDL messages / notes"]
+    HDL -->|Reported locations| INVENTORY
+    HDL -->|Stage-free records; no HDL symbol analysis| RESULT
     RUST --> ENRICH["Read-only enrichment"]
     CPP --> ENRICH
     JAVA --> ENRICH
@@ -59,6 +62,12 @@ flowchart TD
 - Native languages share one lazy inventory; Rust can use separate observed
   crate roots and stream evidence. Capture streams are not merged into a
   claimed chronological order.
+- Yosys Verilog/SystemVerilog parsing uses the existing lazy inventory only
+  for reported locations. The source language is `system_verilog`;
+  unknown positions remain unknown. Generic unlocated errors require
+  executable or Yosys log evidence. Related notes are scoped to contiguous
+  context in one stream. No HDL symbol index, dependency reconstruction or
+  new frontend process is introduced.
 - Compiler-reported locations are preserved. Unresolved filenames and columns
   remain unknown; a syntactic match does not establish a diagnostic location.
 - Java uses one parsed declaration/import index per file within a capture.
@@ -133,7 +142,7 @@ counterparts return the same map plus an explicit truncation boolean.
 
 | Module | Responsibility |
 | --- | --- |
-| `diagnostics/` | Rust, C/C++ and Java compiler parsing and enrichment |
+| `diagnostics/` | Rust, C/C++, Java and Yosys compiler parsing; source enrichment where supported |
 | `cargo_rust/mod.rs` | Pure Rust source index, aliases, impls, tolerant recovery |
 | `cargo_rust/project.rs` | Optional Cargo metadata and macro expansion |
 | `maven_java/analysis.rs` | Shared per-analysis Java declaration/import facts |

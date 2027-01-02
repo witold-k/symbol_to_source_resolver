@@ -11,6 +11,7 @@ mod enrichment;
 mod java;
 mod model;
 mod text;
+mod yosys;
 
 pub use model::{
     DependencyScope, Diagnostic, DiagnosticDependencies, DiagnosticFrame, DiagnosticFrameKind,
@@ -35,7 +36,7 @@ pub struct DiagnosticInput<'a> {
 pub struct ParseOptions {
     /// Read Cargo compiler-message JSON events from stdout.
     pub cargo_json: bool,
-    /// Read native C/C++ and Java messages and textual compiler panic stacks.
+    /// Read native C/C++, Java and Yosys HDL messages and textual compiler panic stacks.
     pub text: bool,
 }
 
@@ -50,7 +51,7 @@ impl Default for ParseOptions {
 
 /// Parse and enrich with one lazily discovered native inventory per capture.
 /// Cargo may require separate crate-root/stream evidence. Preserve order:
-/// Cargo JSON, Rust compiler panics, C/C++, then Java. Unrecognized or
+/// Cargo JSON, Rust compiler panics, C/C++, Java, then Yosys. Unrecognized or
 /// malformed messages do not prevent parsing other diagnostics.
 pub fn parse(input: DiagnosticInput<'_>, options: ParseOptions) -> Vec<Diagnostic> {
     if !options.cargo_json && !options.text {
@@ -73,6 +74,7 @@ pub fn parse(input: DiagnosticInput<'_>, options: ParseOptions) -> Vec<Diagnosti
         diagnostics.extend(cargo::compiler_panics(cwd, stdout, stderr));
         diagnostics.extend(cpp::parse(program, &inventories, stdout, stderr));
         diagnostics.extend(java::parse(&inventories, stdout, stderr));
+        diagnostics.extend(yosys::parse(program, args, &inventories, stdout, stderr));
     }
     diagnostics
 }

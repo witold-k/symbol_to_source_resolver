@@ -371,6 +371,8 @@ impl SourceInventory {
             SourceLanguage::C | SourceLanguage::Cpp | SourceLanguage::COrCpp => |path| cpp_language(path).is_some(),
             SourceLanguage::Rust => is_rust,
             SourceLanguage::Java => is_java,
+            // HDL diagnostics currently retain only compiler-reported evidence.
+            SourceLanguage::SystemVerilog => |_| false,
         };
         let (sources, limited) = self.symbol_sources(preferred, accepts);
         let (matches, indexing_limited) = match language {
@@ -381,6 +383,7 @@ impl SourceInventory {
                 .with_roots(rust_roots).resolve_files_many_with_status(symbols),
             SourceLanguage::Java => (MavenJavaResolver::from_sources(sources)
                 .resolve_files_many(symbols).unwrap_or_default(), false),
+            SourceLanguage::SystemVerilog => (queries.iter().map(|name| (name.clone(), Vec::new())).collect(), false),
         };
         (matches, self.truncated || limited || indexing_limited)
     }

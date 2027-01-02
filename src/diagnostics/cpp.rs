@@ -37,7 +37,8 @@ fn diagnostic_line(line: &str) -> Option<(RawLocation<'_>, &str, &str)> {
 fn extra_note(line: &str) -> Option<(RawLocation<'_>, &str, &str)> {
     let (prefix, message) = unprefix(line).split_once(": note: ")?;
     let raw = reported_location(prefix)?;
-    if Path::new(raw.path).extension().is_some_and(|ext| ext == "java" || ext == "rs") { return None; }
+    if Path::new(raw.path).extension().is_some_and(|ext| ext == "java" || ext == "rs")
+        || crate::source_inventory::is_verilog_source(Path::new(raw.path)) { return None; }
     if raw.path.starts_with('<') || note_kind(message) != Kind::RelatedLocation {
         Some((raw, "note", message))
     } else {
