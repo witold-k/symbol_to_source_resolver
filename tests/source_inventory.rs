@@ -128,6 +128,34 @@ fn explicit_output_roots_and_directory_anchors_preserve_source_priority() {
 }
 
 #[test]
+fn meson_custom_output_directory_preserves_source_priority() {
+    let f = Fixture::new("meson-output");
+    let source = f.put("src/definition.cpp", "void missing() {}");
+    let main = f.put("src/main.cpp", "int main() { missing(); }");
+    f.put("objects/meson-private/coredata.dat", "");
+    let generated = f.put("objects/nested/generated.cpp", "struct FromOutput {};");
+    for i in 0..16_385 {
+        fs::File::create(f.0.join(format!("objects/{i}.tmp"))).unwrap();
+    }
+    let notice = format!("ninja: Entering directory `{}'\nmake: Entering directory '{}'",
+        f.0.join("objects").display(), generated.parent().unwrap().display());
+    // Meson compile -C, or its directory notice alone, identifies the same
+    // output root. A nested directory notice must not promote generated files.
+    for (args, output) in [
+        (vec!["compile".into(), "-C".into(), "objects".into()], ""),
+        (vec!["-C".into(), "src".into()], notice.as_str()),
+    ] {
+        let inventory = SourceInventory::discover(&f.0, &args, output, "");
+        assert!(inventory.discovery_truncated());
+        assert_eq!(inventory.resolve("../src/main.cpp"), Some(main.clone()));
+        let matches = inventory.resolve_symbols(SourceLanguage::Cpp, BTreeSet::from([main.clone()]),
+            &BTreeSet::from(["missing".into(), "FromOutput".into()]), vec![]);
+        assert_eq!(matches["missing"], vec![source.clone()]);
+        assert!(matches["FromOutput"].is_empty());
+    }
+}
+
+#[test]
 fn absolute_dependency_records_ignore_anchors_but_mixed_records_remain_ambiguous() {
     let f = Fixture::new("absolute-records");
     let main = f.put("src/main.cpp", "");
