@@ -149,6 +149,12 @@ impl SourceInventory {
         for name in ["build", "target", "out"] {
             add_base(&mut bases, &cwd, Path::new(name), &mut truncated);
         }
+        // Meson uses -C just like recursive make, but its setup marker
+        // identifies a configured output directory independently of its name.
+        // Classify all accepted anchors before assigning nested ones.
+        output_roots.extend(bases[source_root_count..].iter()
+            .filter(|path| path.join("meson-private/coredata.dat").is_file())
+            .cloned());
         let source_roots = &bases[..source_root_count];
         let mut primary: VecDeque<_> = source_roots.iter().map(|path| (path.clone(), 0)).collect();
         let mut secondary_roots = BTreeSet::new();

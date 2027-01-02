@@ -90,6 +90,9 @@ Observed working-directory anchors within a source tree retain source
 priority unless they are inside a known output root. External anchors are
 searched with the secondary budget; a directory notice or `-C` argument
 alone does not identify generated output.
+An observed anchor containing Meson's `meson-private/coredata.dat` setup
+marker identifies an output root regardless of its directory name; nested
+anchors inherit that classification.
 Generated sources and dependency records are still eligible for enrichment,
 but a large output directory cannot exhaust the source discovery budget.
 Directory entries are processed in sorted order. A directory that cannot fit within

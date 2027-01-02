@@ -180,6 +180,10 @@ and batches symbol queries for C/C++, Rust and Java. Cargo locations use
 metadata command or compiler is started by these APIs. Discovery traverses source roots before generated output roots, with separate
 entry budgets. Observed directory notices inside ordinary source trees
 remain source anchors, rather than automatically becoming output roots.
+Configured Meson output directories identified by their
+`meson-private/coredata.dat` marker use the generated-output budget even
+when selected through `-C` or a directory notice and named differently from
+`build`, `target` or `out`.
 `discovery_truncated()` reports discovery safety limits;
 `resolve_symbols_with_status()` adds indexing and source selection limits to
 its candidate map. Results remain scoped to observed sources.
